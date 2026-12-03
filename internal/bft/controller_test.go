@@ -1855,6 +1855,8 @@ func (*fakeProposer) Start() {}
 
 func (*fakeProposer) RestoredCount() uint64 { return 0 }
 
+func (*fakeProposer) BarrierRestored() bool { return false }
+
 func (p *fakeProposer) Abort() {
 	p.abortOnce.Do(func() {
 		close(p.abortChan)

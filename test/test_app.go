@@ -69,8 +69,10 @@ type App struct {
 	// is verified afterwards, which models an application that installs the new config asynchronously
 	revokeDuringPrune bool
 	revokePending     atomic.Bool
-	messageLost       func(*smartbftprotos.Message) bool
-	lock              sync.Mutex
+	// noBarrier makes IsBarrier return false, as an application that does not tell barriers apart
+	noBarrier   bool
+	messageLost func(*smartbftprotos.Message) bool
+	lock        sync.Mutex
 }
 
 type lastRecord struct {
@@ -291,6 +293,19 @@ func (a *App) MembershipChange() bool {
 	return false
 }
 
+// IsBarrier returns true if the proposal carries a reconfiguration: it is decided alone when the pipeline depth is above one
+func (a *App) IsBarrier(proposal types.Proposal) bool {
+	if a.noBarrier {
+		return false
+	}
+	for _, req := range batchFromBytes(proposal.Payload).Requests {
+		if requestFromBytes(req).Reconfig.InLatestDecision {
+			return true
+		}
+	}
+	return false
+}
+
 // Deliver delivers the given proposal
 func (a *App) Deliver(proposal types.Proposal, signatures []types.Signature) types.Reconfig {
 	a.lock.Lock()
@@ -508,6 +523,7 @@ func newNodeWithConfig(id uint64, network *Network, testName string, testDir str
 			Verifier:           app,
 			Signer:             app,
 			MembershipNotifier: app,
+			PipelineBarrier:    app,
 			RequestInspector:   app,
 			Assembler:          app,
 			Synchronizer:       app,

@@ -414,6 +414,8 @@ type ProposalMaker struct {
 	PipelineDepth uint64
 	// PrePrepareResendInterval is how often the leader of a view with a depth above one resends its open pre-prepares.
 	PrePrepareResendInterval time.Duration
+	// Barrier tells which proposals a view with a depth above one processes alone; nil means none.
+	Barrier api.PipelineBarrier
 }
 
 // NewProposer returns a new view
@@ -445,6 +447,7 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 
 		PipelineDepth:            pm.PipelineDepth,
 		PrePrepareResendInterval: pm.PrePrepareResendInterval,
+		Barrier:                  pm.Barrier,
 	}
 
 	view.ViewSequences.Store(ViewSequence{

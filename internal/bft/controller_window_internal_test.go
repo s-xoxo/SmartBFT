@@ -23,13 +23,15 @@ import (
 
 // fakeView is a Proposer that records what it is asked to propose.
 type fakeView struct {
-	leader    uint64
-	restored  uint64
-	abortChan chan struct{}
-	stopOnce  sync.Once
-	mu        sync.Mutex
-	proposed  []types.Proposal
-	metadata  int
+	leader   uint64
+	restored uint64
+	// barrierRestored is what BarrierRestored reports
+	barrierRestored bool
+	abortChan       chan struct{}
+	stopOnce        sync.Once
+	mu              sync.Mutex
+	proposed        []types.Proposal
+	metadata        int
 }
 
 func newFakeView(leader uint64) *fakeView {
@@ -45,6 +47,8 @@ func (v *fakeView) Propose(proposal types.Proposal) {
 func (v *fakeView) Start() {}
 
 func (v *fakeView) RestoredCount() uint64 { return v.restored }
+
+func (v *fakeView) BarrierRestored() bool { return v.barrierRestored }
 
 func (v *fakeView) Abort() { v.stop() }
 
@@ -82,12 +86,15 @@ func (v *fakeView) proposals() int {
 type fakeProposerBuilder struct {
 	phase    Phase
 	restored uint64 // what the built views report as restored; 0 means "one if the phase is PROPOSED/PREPARED"
-	built    []*fakeView
+	// barrierRestored is what the built views report as BarrierRestored
+	barrierRestored bool
+	built           []*fakeView
 }
 
 func (b *fakeProposerBuilder) NewProposer(leader, _, _, _ uint64, _ int) (Proposer, Phase) {
 	view := newFakeView(leader)
 	view.restored = b.restored
+	view.barrierRestored = b.barrierRestored
 	if b.restored == 0 && (b.phase == PROPOSED || b.phase == PREPARED) {
 		view.restored = 1
 	}
