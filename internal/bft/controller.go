@@ -555,14 +555,14 @@ func (c *Controller) propose(view Proposer) {
 		// The view stopped while the batch was built; its requests stay in the pool for the next view.
 		return
 	}
-	// The requests of a proposal in flight are not batched again until it is delivered or the view ends.
-	requests := make([]types.RequestInfo, 0, len(nextBatch))
-	for _, request := range nextBatch {
-		requests = append(requests, c.RequestInspector.RequestID(request))
-	}
-	c.RequestPool.Reserve(requests)
 	metadata := view.GetMetadata()
 	proposal := c.Assembler.AssembleProposal(metadata, nextBatch)
+	if c.depth() > 1 {
+		// The requests of a proposal in flight are not batched again until it is delivered or the view ends.
+		// Only those the assembler put in the proposal: what it left out of the batch is batched again right
+		// away. With a depth of one the next batch is built after the delivery, which removed them.
+		c.RequestPool.Reserve(c.Verifier.RequestsFromProposal(proposal))
+	}
 	if c.isBarrier(proposal) {
 		// Marked before the proposal is made, so that its decision finds the mark.
 		c.parkTokens(view, 0)

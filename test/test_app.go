@@ -70,7 +70,10 @@ type App struct {
 	revokeDuringPrune bool
 	revokePending     atomic.Bool
 	// noBarrier makes IsBarrier return false, as an application that does not tell barriers apart
-	noBarrier   bool
+	noBarrier bool
+	// soloClient is a client whose requests the assembler puts alone in a proposal, cutting the batch it is
+	// given at them, as an application that keeps a configuration transaction in a block of its own does
+	soloClient  string
 	messageLost func(*smartbftprotos.Message) bool
 	lock        sync.Mutex
 }
@@ -284,9 +287,27 @@ func (a *App) SignProposal(_ types.Proposal, aux []byte) *types.Signature {
 func (a *App) AssembleProposal(metadata []byte, requests [][]byte) types.Proposal {
 	return types.Proposal{
 		VerificationSequence: int64(a.verificationSeq.Load()),
-		Payload:              batch{Requests: requests}.toBytes(),
+		Payload:              batch{Requests: a.cutBatch(requests)}.toBytes(),
 		Metadata:             metadata,
 	}
+}
+
+// cutBatch returns the requests of the batch that go in the next proposal: all of them, unless one is of the
+// solo client: then that one alone if it is the first, and otherwise those before it.
+func (a *App) cutBatch(requests [][]byte) [][]byte {
+	if a.soloClient == "" {
+		return requests
+	}
+	for i, req := range requests {
+		if requestFromBytes(req).ClientID != a.soloClient {
+			continue
+		}
+		if i == 0 {
+			return requests[:1]
+		}
+		return requests[:i]
+	}
+	return requests
 }
 
 func (a *App) MembershipChange() bool {

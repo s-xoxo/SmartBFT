@@ -181,6 +181,13 @@ func (fakeAssembler) AssembleProposal(metadata []byte, requests [][]byte) types.
 	return types.Proposal{Metadata: metadata, Payload: requests[0]}
 }
 
+// payloadVerifier reports the payload of a proposal as its only request, which is how fakeAssembler builds one.
+type payloadVerifier struct{ noopVerifier }
+
+func (payloadVerifier) RequestsFromProposal(proposal types.Proposal) []types.RequestInfo {
+	return []types.RequestInfo{{ClientID: "c", ID: string(proposal.Payload)}}
+}
+
 // newWindowController returns a controller of a 4-node cluster, with its leader token channel and current
 // view set up as Start would, but without its goroutines, so that the tests drive it step by step.
 func newWindowController(id, depth uint64, builder *fakeProposerBuilder) (*Controller, *fakePool) {
@@ -195,7 +202,7 @@ func newWindowController(id, depth uint64, builder *fakeProposerBuilder) (*Contr
 		PipelineDepth:    depth,
 		Logger:           zap.NewNop().Sugar(),
 		Deliver:          applicationFunc(func(types.Proposal, []types.Signature) types.Reconfig { return types.Reconfig{} }),
-		Verifier:         noopVerifier{},
+		Verifier:         payloadVerifier{},
 		Checkpoint:       checkpoint,
 		InFlight:         &InFlightData{},
 		RequestPool:      pool,
@@ -341,6 +348,33 @@ func TestProposerLoopDiscardsTokenOnStoppedView(t *testing.T) {
 		c.propose(view)
 		require.Zero(t, view.proposals())
 		require.Empty(t, c.leaderToken)
+	})
+}
+
+// TestProposerReservesTheProposalNotTheBatch covers what the leader reserves in the pool when the assembler
+// puts only a part of the batch in the proposal (here the first request): with a pipeline the requests of the
+// proposal, so that the rest of the batch is batched again while the proposal is in flight; with a depth of
+// one nothing, as the next batch is built after the delivery removed them, and the verifier is not asked.
+func TestProposerReservesTheProposalNotTheBatch(t *testing.T) {
+	batch := [][]byte{[]byte("r1"), []byte("r2"), []byte("r3")}
+
+	t.Run("depth 2", func(t *testing.T) {
+		c, pool := newWindowController(1, 2, &fakeProposerBuilder{phase: COMMITTED})
+		c.Batcher = &fakeBatcher{batches: [][][]byte{batch}}
+		view := newFakeView(1)
+		c.propose(view)
+		require.Equal(t, 1, view.proposals())
+		require.Equal(t, [][]types.RequestInfo{{{ClientID: "c", ID: "r1"}}}, pool.reserved)
+	})
+
+	t.Run("depth 1", func(t *testing.T) {
+		c, pool := newWindowController(1, 1, &fakeProposerBuilder{phase: COMMITTED})
+		c.Verifier = noopVerifier{} // panics when asked for the requests of a proposal
+		c.Batcher = &fakeBatcher{batches: [][][]byte{batch}}
+		view := newFakeView(1)
+		c.propose(view)
+		require.Equal(t, 1, view.proposals())
+		require.Empty(t, pool.reserved)
 	})
 }
 
