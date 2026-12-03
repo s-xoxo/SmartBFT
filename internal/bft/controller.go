@@ -74,11 +74,19 @@ type Proposer interface {
 	GetLeaderID() uint64
 	GetMetadata() []byte
 	HandleMessage(sender uint64, m *protos.Message)
+	PipelineView
+}
+
+// PipelineView is what the controller asks a view about its pipeline
+type PipelineView interface {
 	// RestoredCount is how many proposals in flight the view started with (restored from the WAL, or
 	// carried over by a view change); they occupy that many places of the pipeline.
 	RestoredCount() uint64
 	// BarrierRestored tells whether one of those proposals is a barrier (api.PipelineBarrier).
 	BarrierRestored() bool
+	// LastProposal is the last proposal of the view: the last one proposed in it, or before any the highest
+	// of the proposals in flight it started with. nil if it has none.
+	LastProposal() *types.Proposal
 }
 
 // ProposerBuilder builds a new Proposer
@@ -555,19 +563,33 @@ func (c *Controller) propose(view Proposer) {
 		// The view stopped while the batch was built; its requests stay in the pool for the next view.
 		return
 	}
-	// The requests of a proposal in flight are not batched again until it is delivered or the view ends.
-	requests := make([]types.RequestInfo, 0, len(nextBatch))
-	for _, request := range nextBatch {
-		requests = append(requests, c.RequestInspector.RequestID(request))
-	}
-	c.RequestPool.Reserve(requests)
 	metadata := view.GetMetadata()
-	proposal := c.Assembler.AssembleProposal(metadata, nextBatch)
+	proposal := c.assemble(view, metadata, nextBatch)
+	if c.depth() > 1 {
+		// The requests of a proposal in flight are not batched again until it is delivered or the view ends.
+		// Only those the assembler put in the proposal: what it left out of the batch is batched again right
+		// away. With a depth of one the next batch is built after the delivery, which removed them.
+		c.RequestPool.Reserve(c.Verifier.RequestsFromProposal(proposal))
+	}
 	if c.isBarrier(proposal) {
 		// Marked before the proposal is made, so that its decision finds the mark.
 		c.parkTokens(view, 0)
 	}
 	view.Propose(proposal)
+}
+
+// assemble creates the next proposal of the view. With a pipeline depth above one the proposals before it may
+// still be in flight, so an assembler that can be told the proposal it follows (api.PipelineAssembler) is
+// told the last one of the view; once that one is delivered it is what the assembler would have found itself.
+func (c *Controller) assemble(view Proposer, metadata []byte, batch [][]byte) types.Proposal {
+	if c.depth() > 1 {
+		if assembler, ok := c.Assembler.(api.PipelineAssembler); ok {
+			if prev := view.LastProposal(); prev != nil {
+				return assembler.AssembleProposalAfter(metadata, batch, *prev)
+			}
+		}
+	}
+	return c.Assembler.AssembleProposal(metadata, batch)
 }
 
 func (c *Controller) run() {

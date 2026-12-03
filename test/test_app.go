@@ -6,6 +6,8 @@
 package test
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/asn1"
 	"fmt"
 	"path/filepath"
@@ -70,10 +72,28 @@ type App struct {
 	revokeDuringPrune bool
 	revokePending     atomic.Bool
 	// noBarrier makes IsBarrier return false, as an application that does not tell barriers apart
-	noBarrier   bool
-	messageLost func(*smartbftprotos.Message) bool
-	lock        sync.Mutex
+	noBarrier bool
+	// soloClient is a client whose requests the assembler puts alone in a proposal, cutting the batch it is
+	// given at them, as an application that keeps a configuration transaction in a block of its own does
+	soloClient string
+	// chained makes the application chain its proposals as a ledger chains its blocks: the header of a
+	// proposal is a hash of the proposal before it, the verifier rejects a proposal whose header is not that of
+	// its predecessor, and delivering one that does not follow the last delivered panics
+	chained bool
+	// plainOnly hides the pipeline extensions (api.PipelineAssembler and api.PipelineVerifier) from the
+	// consensus, as an application that chains its proposals and does not implement them
+	plainOnly bool
+	// assembledAfter and verifiedAfter count the proposals assembled and verified through those extensions
+	assembledAfter atomic.Uint64
+	verifiedAfter  atomic.Uint64
+	messageLost    func(*smartbftprotos.Message) bool
+	lock           sync.Mutex
 }
+
+// plainAssembler and plainVerifier expose nothing but the interface they embed.
+type plainAssembler struct{ api.Assembler }
+
+type plainVerifier struct{ api.Verifier }
 
 type lastRecord struct {
 	proposal   types.Proposal
@@ -114,6 +134,7 @@ func (a *App) Sync() types.SyncResponse {
 	reconfigSync := types.ReconfigSync{InReplicatedDecisions: false}
 	for _, record := range records {
 		proposal := types.Proposal{
+			Header:   record.Header,
 			Payload:  record.Batch.toBytes(),
 			Metadata: record.Metadata,
 		}
@@ -211,8 +232,46 @@ func (a *App) RequestID(req []byte) types.RequestInfo {
 	}
 }
 
+// chainHeader returns the header of the proposal that follows prev in a chained application.
+func chainHeader(prev types.Proposal) []byte {
+	h := sha256.New()
+	h.Write(prev.Header)
+	h.Write(prev.Payload)
+	return h.Sum(nil)
+}
+
+// lastDelivered returns the last proposal the application delivered.
+func (a *App) lastDelivered() types.Proposal {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	return a.lastRecord.proposal
+}
+
 // VerifyProposal verifies the given proposal and returns the included requests
 func (a *App) VerifyProposal(proposal types.Proposal) ([]types.RequestInfo, error) {
+	if a.chained {
+		return a.verifyAfter(proposal, a.lastDelivered())
+	}
+	return a.requestsOf(proposal), nil
+}
+
+// VerifyProposalAfter verifies the given proposal as the one that follows prev
+func (a *App) VerifyProposalAfter(proposal, prev types.Proposal) ([]types.RequestInfo, error) {
+	a.verifiedAfter.Add(1)
+	if a.chained {
+		return a.verifyAfter(proposal, prev)
+	}
+	return a.VerifyProposal(proposal)
+}
+
+func (a *App) verifyAfter(proposal, prev types.Proposal) ([]types.RequestInfo, error) {
+	if !bytes.Equal(proposal.Header, chainHeader(prev)) {
+		return nil, fmt.Errorf("proposal header %x does not follow the previous proposal, expected %x", proposal.Header, chainHeader(prev))
+	}
+	return a.requestsOf(proposal), nil
+}
+
+func (a *App) requestsOf(proposal types.Proposal) []types.RequestInfo {
 	blockData := batchFromBytes(proposal.Payload)
 	requests := make([]types.RequestInfo, 0)
 	for _, t := range blockData.Requests {
@@ -220,7 +279,7 @@ func (a *App) VerifyProposal(proposal types.Proposal) ([]types.RequestInfo, erro
 		reqInfo := types.RequestInfo{ID: req.ID, ClientID: req.ClientID}
 		requests = append(requests, reqInfo)
 	}
-	return requests, nil
+	return requests
 }
 
 // RequestsFromProposal returns from the given proposal the included requests' info
@@ -282,11 +341,43 @@ func (a *App) SignProposal(_ types.Proposal, aux []byte) *types.Signature {
 
 // AssembleProposal assembles a new proposal from the given requests
 func (a *App) AssembleProposal(metadata []byte, requests [][]byte) types.Proposal {
-	return types.Proposal{
+	proposal := types.Proposal{
 		VerificationSequence: int64(a.verificationSeq.Load()),
-		Payload:              batch{Requests: requests}.toBytes(),
+		Payload:              batch{Requests: a.cutBatch(requests)}.toBytes(),
 		Metadata:             metadata,
 	}
+	if a.chained {
+		proposal.Header = chainHeader(a.lastDelivered())
+	}
+	return proposal
+}
+
+// AssembleProposalAfter assembles a new proposal from the given requests, as the one that follows prev
+func (a *App) AssembleProposalAfter(metadata []byte, requests [][]byte, prev types.Proposal) types.Proposal {
+	a.assembledAfter.Add(1)
+	proposal := a.AssembleProposal(metadata, requests)
+	if a.chained {
+		proposal.Header = chainHeader(prev)
+	}
+	return proposal
+}
+
+// cutBatch returns the requests of the batch that go in the next proposal: all of them, unless one is of the
+// solo client: then that one alone if it is the first, and otherwise those before it.
+func (a *App) cutBatch(requests [][]byte) [][]byte {
+	if a.soloClient == "" {
+		return requests
+	}
+	for i, req := range requests {
+		if requestFromBytes(req).ClientID != a.soloClient {
+			continue
+		}
+		if i == 0 {
+			return requests[:1]
+		}
+		return requests[:i]
+	}
+	return requests
 }
 
 func (a *App) MembershipChange() bool {
@@ -319,6 +410,12 @@ func (a *App) Deliver(proposal types.Proposal, signatures []types.Signature) typ
 	record := &AppRecord{
 		Metadata: proposal.Metadata,
 		Batch:    batchFromBytes(proposal.Payload),
+	}
+	if a.chained {
+		if expected := chainHeader(a.lastRecord.proposal); !bytes.Equal(proposal.Header, expected) {
+			a.logger.Panicf("Delivered a proposal with header %x that does not follow the last one, expected %x", proposal.Header, expected)
+		}
+		record.Header = proposal.Header
 	}
 	a.Node.cb.add(record)
 	a.lastDecision = &types.Decision{
@@ -406,6 +503,7 @@ func (cb *committedBatches) readAll(from *smartbftprotos.ViewMetadata) []*AppRec
 			continue
 		}
 		res = append(res, &AppRecord{
+			Header:   entry.Header,
 			Metadata: entry.Metadata,
 			Batch:    entry.Batch,
 		})
@@ -457,6 +555,8 @@ func batchFromBytes(rawBlock []byte) *batch {
 type AppRecord struct {
 	Batch    *batch
 	Metadata []byte
+	// Header is the header of the proposal, kept only by an application that chains its proposals
+	Header []byte
 }
 
 // newNode creates a node running fastConfig with the given leader rotation settings.
@@ -531,6 +631,10 @@ func newNodeWithConfig(id uint64, network *Network, testName string, testDir str
 			WALInitialContent:  walInitialEntries,
 			LastProposal:       app.lastRecord.proposal,
 			LastSignatures:     app.lastRecord.signatures,
+		}
+		if app.plainOnly {
+			c.Assembler = plainAssembler{app}
+			c.Verifier = plainVerifier{app}
 		}
 		if app.heartbeatTime != nil {
 			app.clock.Stop()
