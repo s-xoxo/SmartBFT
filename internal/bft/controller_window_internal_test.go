@@ -27,6 +27,8 @@ type fakeView struct {
 	restored uint64
 	// barrierRestored is what BarrierRestored reports
 	barrierRestored bool
+	// lag is what FollowerLag reports
+	lag uint64
 	// last is what LastProposal reports: the last proposal made, or the one a test starts the view with
 	last      *types.Proposal
 	abortChan chan struct{}
@@ -58,6 +60,8 @@ func (v *fakeView) Start() {}
 func (v *fakeView) RestoredCount() uint64 { return v.restored }
 
 func (v *fakeView) BarrierRestored() bool { return v.barrierRestored }
+
+func (v *fakeView) FollowerLag() uint64 { return v.lag }
 
 func (v *fakeView) Abort() { v.stop() }
 

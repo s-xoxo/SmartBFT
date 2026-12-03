@@ -1859,6 +1859,8 @@ func (*fakeProposer) BarrierRestored() bool { return false }
 
 func (*fakeProposer) LastProposal() *types.Proposal { return nil }
 
+func (*fakeProposer) FollowerLag() uint64 { return 0 }
+
 func (p *fakeProposer) Abort() {
 	p.abortOnce.Do(func() {
 		close(p.abortChan)
