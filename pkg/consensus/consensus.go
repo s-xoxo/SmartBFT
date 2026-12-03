@@ -44,15 +44,17 @@ type Consensus struct {
 	Signer             bft.Signer
 	Verifier           bft.Verifier
 	MembershipNotifier bft.MembershipNotifier
-	RequestInspector   bft.RequestInspector
-	Synchronizer       bft.Synchronizer
-	Logger             bft.Logger
-	Metrics            *bft.Metrics
-	Metadata           *protos.ViewMetadata
-	LastProposal       types.Proposal
-	LastSignatures     []types.Signature
-	Scheduler          <-chan time.Time
-	ViewChangerTicker  <-chan time.Time
+	// PipelineBarrier optionally tells which proposals are decided alone when Config.PipelineDepthMax is above one.
+	PipelineBarrier   bft.PipelineBarrier
+	RequestInspector  bft.RequestInspector
+	Synchronizer      bft.Synchronizer
+	Logger            bft.Logger
+	Metrics           *bft.Metrics
+	Metadata          *protos.ViewMetadata
+	LastProposal      types.Proposal
+	LastSignatures    []types.Signature
+	Scheduler         <-chan time.Time
+	ViewChangerTicker <-chan time.Time
 
 	submittedChan chan struct{}
 	inFlight      *algorithm.InFlightData
@@ -357,6 +359,7 @@ func (c *Consensus) proposalMaker() *algorithm.ProposalMaker {
 
 		PipelineDepth:            c.Config.EffectivePipelineDepth(),
 		PrePrepareResendInterval: c.prePrepareResendInterval(),
+		Barrier:                  c.PipelineBarrier,
 	}
 }
 
@@ -454,6 +457,7 @@ func (c *Consensus) createComponents() {
 		LeaderRotation:     c.Config.LeaderRotation,
 		DecisionsPerLeader: c.Config.DecisionsPerLeader,
 		PipelineDepth:      c.Config.EffectivePipelineDepth(),
+		Barrier:            c.PipelineBarrier,
 		Verifier:           c.Verifier,
 		Logger:             c.Logger,
 		Assembler:          c.Assembler,

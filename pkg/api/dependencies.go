@@ -76,6 +76,18 @@ type MembershipNotifier interface {
 	MembershipChange() bool
 }
 
+// PipelineBarrier tells which proposals must be decided alone when the pipeline depth is above one
+// (Configuration.PipelineDepthMax). It is optional: without it, or with a depth of one, no proposal is a barrier.
+type PipelineBarrier interface {
+	// IsBarrier returns true if delivering the proposal changes how the proposals after it are assembled or
+	// verified, as a proposal that carries a reconfiguration or advances the verification sequence does.
+	// A node processes such a proposal only once every proposal before it was delivered, and processes
+	// nothing after it until it is delivered; a leader proposes nothing after it until then.
+	// The answer must depend on the proposal alone, so that every node gives the same one, and the
+	// method is called from several goroutines.
+	IsBarrier(proposal bft.Proposal) bool
+}
+
 // RequestInspector extracts info (i.e. request id and client id) from a given request.
 type RequestInspector interface {
 	// RequestID returns info about the given request.

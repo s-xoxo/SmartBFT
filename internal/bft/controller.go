@@ -77,6 +77,8 @@ type Proposer interface {
 	// RestoredCount is how many proposals in flight the view started with (restored from the WAL, or
 	// carried over by a view change); they occupy that many places of the pipeline.
 	RestoredCount() uint64
+	// BarrierRestored tells whether one of those proposals is a barrier (api.PipelineBarrier).
+	BarrierRestored() bool
 }
 
 // ProposerBuilder builds a new Proposer
@@ -96,8 +98,11 @@ type Controller struct {
 	// PipelineDepth is the number of proposals this node may have in flight when it leads, W (0 = 1): the
 	// capacity of the leader token channel. The view enforces the same bound on what it accepts.
 	PipelineDepth uint64
-	RequestPool   RequestPool
-	Batcher       Batcher
+	// Barrier tells which proposals are barriers (api.PipelineBarrier): with a depth above one the leader
+	// proposes nothing after a barrier until it is delivered. nil means no proposal is a barrier.
+	Barrier     api.PipelineBarrier
+	RequestPool RequestPool
+	Batcher     Batcher
 	// BatchTuner adjusts the Batcher's parameters from what the leader observes (AdaptiveBatch).
 	// nil (the default) leaves the batch parameters unchanged.
 	BatchTuner       *BatchTuner
@@ -140,7 +145,15 @@ type Controller struct {
 	// leaderToken holds one token per proposal the leader may still put in flight (capacity PipelineDepth).
 	// A token carries the view it was issued for, so that a proposal is never made to a later view with a
 	// token of an earlier one: the view is the generation the token belongs to (R7).
-	leaderToken          chan Proposer
+	leaderToken chan Proposer
+	// barrierView is the view in which this leader has a barrier in flight, nil when it has none. The tokens
+	// the proposer takes meanwhile are parked (counted in parkedTokens) and issued again when the barrier is
+	// delivered, so that len(tokens) + in flight + parked == W. The view makes a mark that outlived its view
+	// harmless: tokens and decisions of another view do not match it, and startView clears it.
+	barrierLock  sync.Mutex
+	barrierView  Proposer
+	parkedTokens uint64
+
 	verificationSequence atomic.Uint64
 
 	controllerDone sync.WaitGroup
@@ -391,6 +404,7 @@ func (c *Controller) startView(proposalSequence uint64) {
 	// Reservations belong to the view that proposed the requests; the requests of proposals the previous
 	// view did not deliver are proposed again by this one.
 	c.RequestPool.UnreserveAll()
+	c.clearBarrier()
 
 	role := Follower
 	leader, _ := c.iAmTheLeader()
@@ -404,7 +418,11 @@ func (c *Controller) startView(proposalSequence uint64) {
 		// len(tokens) + in flight + restored == W. With a depth of one this is one token when nothing was
 		// restored, none otherwise, as before.
 		restored := min(view.RestoredCount(), c.depth())
-		if tokens := c.depth() - restored; tokens > 0 {
+		if tokens := c.depth() - restored; tokens > 0 && c.barrierEnabled() && view.BarrierRestored() {
+			// The view restored a barrier in flight: its tokens wait for the delivery of the barrier.
+			c.Logger.Debugf("Parking %d leader tokens behind the barrier the view restored", tokens)
+			c.parkTokens(view, tokens)
+		} else if tokens > 0 {
 			c.Logger.Debugf("Acquiring leader token when starting view with phase %s", initPhase.String())
 			c.acquireLeaderTokens(view, tokens)
 		} else {
@@ -518,6 +536,9 @@ func (c *Controller) propose(view Proposer) {
 	if c.stopped() || c.Batcher.Closed() || view.Stopped() {
 		return
 	}
+	if c.parkBehindBarrier(view) {
+		return // the token is issued again when the barrier in flight is delivered
+	}
 	nextBatch := c.Batcher.NextBatch()
 	if len(nextBatch) == 0 { // no requests in this batch
 		if c.BatchTuner != nil {
@@ -542,6 +563,10 @@ func (c *Controller) propose(view Proposer) {
 	c.RequestPool.Reserve(requests)
 	metadata := view.GetMetadata()
 	proposal := c.Assembler.AssembleProposal(metadata, nextBatch)
+	if c.isBarrier(proposal) {
+		// Marked before the proposal is made, so that its decision finds the mark.
+		c.parkTokens(view, 0)
+	}
 	view.Propose(proposal)
 }
 
@@ -647,7 +672,9 @@ func (c *Controller) decide(d decision) {
 			// The delivered requests are out of the pool; adjust the parameters the next NextBatch call reads.
 			c.BatchTuner.OnDecision()
 		}
-		c.acquireLeaderTokens(currView, 1) // R2: the delivered proposal frees one slot of the pipeline
+		// R2: the delivered proposal frees one slot of the pipeline; a delivered barrier also frees the
+		// tokens that were parked behind it.
+		c.acquireLeaderTokens(currView, 1+c.releaseBarrier(d))
 	}
 }
 
@@ -871,6 +898,57 @@ func (c *Controller) acquireLeaderTokens(view Proposer, n uint64) {
 			return
 		}
 	}
+}
+
+// barrierEnabled tells whether barriers are in effect: the application tells them apart and the depth is above one.
+func (c *Controller) barrierEnabled() bool {
+	return c.Barrier != nil && c.depth() > 1
+}
+
+func (c *Controller) isBarrier(proposal types.Proposal) bool {
+	return c.barrierEnabled() && c.Barrier.IsBarrier(proposal)
+}
+
+// parkTokens marks that the given view has a barrier in flight and sets n of its tokens aside.
+func (c *Controller) parkTokens(view Proposer, n uint64) {
+	c.barrierLock.Lock()
+	defer c.barrierLock.Unlock()
+	c.barrierView = view
+	c.parkedTokens = n
+}
+
+// parkBehindBarrier sets the token that was just taken for the given view aside if the view has a barrier in flight.
+func (c *Controller) parkBehindBarrier(view Proposer) bool {
+	c.barrierLock.Lock()
+	defer c.barrierLock.Unlock()
+	if c.barrierView == nil || c.barrierView != view {
+		return false
+	}
+	c.parkedTokens++
+	return true
+}
+
+// releaseBarrier returns the number of tokens that were parked behind the barrier of the deciding view if the
+// decision is that barrier, and clears the mark.
+func (c *Controller) releaseBarrier(d decision) uint64 {
+	if !c.isBarrier(d.proposal) {
+		return 0
+	}
+	c.barrierLock.Lock()
+	defer c.barrierLock.Unlock()
+	if c.barrierView == nil || c.barrierView != d.view {
+		return 0
+	}
+	parked := c.parkedTokens
+	c.barrierView, c.parkedTokens = nil, 0
+	return parked
+}
+
+// clearBarrier forgets the barrier of the previous view and the tokens parked behind it.
+func (c *Controller) clearBarrier() {
+	c.barrierLock.Lock()
+	defer c.barrierLock.Unlock()
+	c.barrierView, c.parkedTokens = nil, 0
 }
 
 // drainLeaderTokens takes back every leader token that was not consumed.

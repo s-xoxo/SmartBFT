@@ -106,6 +106,11 @@ type View struct {
 	// the sequences above it (the prefix rule). 0 disables it. With a depth of one nothing is ever resent:
 	// the sequential protocol sends every message once and recovers through sync.
 	PrePrepareResendInterval time.Duration
+	// Barrier tells which proposals are barriers (api.PipelineBarrier). With a depth above one a barrier is
+	// processed only as the lowest undelivered sequence and nothing above it is processed before it is
+	// delivered, so a barrier in flight is the only proposal in flight, as every proposal is with a depth of
+	// one. nil means no proposal is a barrier; with a depth of one it is never asked.
+	Barrier api.PipelineBarrier
 	// Runtime
 	lastVotedProposalByID map[uint64]*protos.Commit
 	incMsgs               chan *incMsg
@@ -119,6 +124,8 @@ type View struct {
 	// first (state.go). Start moves them into their slots; restoredCount keeps how many for the controller.
 	restored      []*restoredSlot
 	restoredCount uint64
+	// barrierRestored is set when one of them is a barrier (it is then the only one).
+	barrierRestored bool
 	// seqLock guards ProposalSequence, DecisionsInView and head between the view goroutine, which
 	// writes them, and the leader's proposer goroutine, which reads them in GetMetadata and Propose.
 	seqLock sync.Mutex
@@ -185,6 +192,9 @@ type seqState struct {
 	commitSent        *protos.Message // the commit sent, as an assist message for lagging nodes
 	prepareBroadcast  bool            // the prepare was broadcast once since the slot became proposed
 	commitBroadcast   bool            // the commit was broadcast once since the slot became prepared
+
+	barrier      bool // the proposal of the slot is a barrier (View.Barrier); valid once barrierKnown
+	barrierKnown bool
 }
 
 // digest returns the digest of the proposal of the slot, computed once.
@@ -277,6 +287,9 @@ func (v *View) setup() {
 			}
 			if v.SelfID == v.LeaderID {
 				slot.prePrepare = r.prePrepare()
+			}
+			if v.isBarrier(slot) {
+				v.barrierRestored = true
 			}
 		}
 		v.head = v.restored[len(v.restored)-1].seq + 1
@@ -480,6 +493,9 @@ func (v *View) stepWindow() {
 			if slot.prePrepare == nil {
 				return // a gap: its votes and those of the sequences above are kept until it is filled
 			}
+			if seq != low && v.isBarrier(slot) {
+				return // a barrier is processed alone: it waits until every sequence below it was delivered
+			}
 			if !v.processProposal(slot) {
 				return // the proposal was rejected and the view is stopping
 			}
@@ -499,7 +515,37 @@ func (v *View) stepWindow() {
 			v.stepCommits(slot)
 		}
 		// a committed slot waits for tryDeliver, which delivers in order
+		if v.isBarrier(slot) {
+			return // nothing above a barrier is processed before the barrier is delivered
+		}
 	}
+}
+
+// isBarrier tells whether the proposal of the slot is a barrier, asking the application once per slot.
+// The slot holds a pre-prepare or, when it was restored, a proposal.
+func (v *View) isBarrier(slot *seqState) bool {
+	if v.Barrier == nil || v.depth() <= 1 {
+		return false
+	}
+	if slot.barrierKnown {
+		return slot.barrier
+	}
+	switch {
+	case slot.proposal != nil:
+		slot.barrier = v.Barrier.IsBarrier(*slot.proposal)
+	case slot.prePrepare != nil:
+		prop := slot.prePrepare.GetPrePrepare().GetProposal()
+		slot.barrier = v.Barrier.IsBarrier(types.Proposal{
+			VerificationSequence: int64(prop.GetVerificationSequence()),
+			Metadata:             prop.GetMetadata(),
+			Payload:              prop.GetPayload(),
+			Header:               prop.GetHeader(),
+		})
+	default:
+		return false
+	}
+	slot.barrierKnown = true
+	return slot.barrier
 }
 
 // phaseOfLowest maps the slot of the lowest undelivered sequence to the phase of the view.
@@ -575,14 +621,22 @@ func (v *View) resendPrePrepares() {
 	v.seqLock.Unlock()
 	for seq := v.ProposalSequence; seq < head; seq++ {
 		slot := v.slots[seq]
-		if slot == nil || slot.prePrepare == nil || slot.phase >= slotPrepared {
+		// A pre-prepare that was not processed yet (slotEmpty) was not broadcast either: it is not persisted, or
+		// it is a barrier, or above one, that waits for the sequences below it.
+		if slot == nil || slot.prePrepare == nil || slot.phase != slotProposed {
 			continue
 		}
 		v.Comm.BroadcastConsensus(slot.prePrepare)
-		if slot.phase == slotProposed && slot.lastBroadcastSent != nil {
+		if slot.lastBroadcastSent != nil {
 			v.Comm.BroadcastConsensus(slot.lastBroadcastSent) // the prepare this leader sent for it
 		}
 	}
+}
+
+// BarrierRestored tells whether a proposal in flight the view started with is a barrier. The leader then
+// proposes nothing until it is delivered.
+func (v *View) BarrierRestored() bool {
+	return v.barrierRestored
 }
 
 // RestoredCount returns how many proposals in flight the view started with: restored from the WAL, or the
