@@ -457,6 +457,41 @@ func TestFollowerBehindSync(t *testing.T) {
 	handler.AssertNumberOfCalls(t, "Sync", 1)
 }
 
+// TestFollowerBehindPipelined covers how far behind the leader's heartbeat a follower may be before it syncs
+// right away: one sequence with depth 1, as it always was, and the sequences it keeps messages for above that.
+func TestFollowerBehindPipelined(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		depth     uint64
+		leaderSeq uint64
+		syncs     int
+	}{
+		{name: "depth 1, one behind", depth: 1, leaderSeq: 10, syncs: 0},
+		{name: "depth 1, two behind", depth: 1, leaderSeq: 11, syncs: 1},
+		{name: "depth 4, two behind", depth: 4, leaderSeq: 11, syncs: 0},
+		{name: "depth 4, sixteen behind", depth: 4, leaderSeq: 25, syncs: 0},
+		{name: "depth 4, seventeen behind", depth: 4, leaderSeq: 26, syncs: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			basicLog, err := zap.NewDevelopment()
+			require.NoError(t, err)
+
+			handler := &mocks.HeartbeatEventHandler{}
+			handler.On("Sync")
+			vs := &atomic.Value{}
+			vs.Store(bft.ViewSequence{ViewActive: true, ProposalSeq: 9})
+			hm := bft.NewHeartbeatMonitor(make(chan time.Time), basicLog.Sugar(), types.DefaultConfig.LeaderHeartbeatTimeout, types.DefaultConfig.LeaderHeartbeatCount, &mocks.CommMock{}, 4, handler, vs, 3)
+			hm.PipelineDepth = tc.depth
+
+			hm.ChangeRole(bft.Follower, 10, 12)
+			hm.ProcessMsg(12, makeHeartBeat(10, tc.leaderSeq))
+			hm.ProcessMsg(12, makeHeartBeat(10, 9)) // handled only after the heartbeat above was
+			hm.Close()
+			handler.AssertNumberOfCalls(t, "Sync", tc.syncs)
+		})
+	}
+}
+
 type fakeTime struct {
 	time time.Time
 }

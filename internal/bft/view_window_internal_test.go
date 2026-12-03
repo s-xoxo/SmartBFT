@@ -427,7 +427,8 @@ func viewSequenceOf(v *View) ViewSequence {
 // TestViewSlotRouting covers processMsg's routing by sequence for depths 1, 2 and 4 (I1, I2, I8): a sequence
 // below the window of delivered sequences or above the accepted window creates no slot (and a commit there
 // feeds discoverIfSyncNeeded), a delivered sequence is answered with the prepare or commit sent for it, and
-// [low, low+W] is accepted. With depth 1 the split is {low-1}, {low, low+1} and the rest, as it was.
+// [low, low+4W] is accepted: [low, low+W) processed and the rest kept. With depth 1 the split is {low-1},
+// {low, low+1} and the rest, as it was.
 func TestViewSlotRouting(t *testing.T) {
 	for _, depth := range []uint64{1, 2, 4} {
 		t.Run(fmt.Sprintf("depth %d", depth), func(t *testing.T) {
@@ -472,10 +473,12 @@ func TestViewSlotRouting(t *testing.T) {
 			}
 			require.Equal(t, 2, f.logs.count("Got pre-prepare for sequence"))
 
-			// Accepted: [low, low+W] get a slot and register votes; own votes and pre-prepares from others are ignored.
-			accepted := []uint64{low, low + depth - 1, low + depth}
+			// Accepted: [low, low+4W] get a slot and register votes; own votes and pre-prepares from others are ignored.
+			accepted := []uint64{low, low + depth - 1, low + depth, low + 4*depth}
+			tooNew := low + 4*depth + 1
 			if depth == 1 {
 				accepted = []uint64{low, low + 1}
+				tooNew = low + 2
 			}
 			for _, seq := range accepted {
 				v.processMsg(3, prepareMsg(seq, "d", false))
@@ -496,7 +499,6 @@ func TestViewSlotRouting(t *testing.T) {
 			require.Equal(t, len(accepted)-1, f.logs.count("Got a pre-prepare for next sequence without processing previous one, dropping message"))
 
 			// Above the accepted window: no slot.
-			tooNew := low + depth + 1
 			v.processMsg(3, prepareMsg(tooNew, "d", false))
 			v.processMsg(3, commitMsg(tooNew, "d", 3, false))
 			v.processMsg(windowLeader, prePrepareMsg(tooNew, windowProposal(tooNew, 0)))
@@ -566,8 +568,8 @@ func TestViewFollowerPreparePrecondition(t *testing.T) {
 	low := windowLow
 	second := windowProposal(low+1, windowDecisionsFor(low+1))
 	v.HandleMessage(windowLeader, prePrepareMsg(low+1, second))
-	// A message above the window is logged once it is processed, after the pre-prepare above: a probe.
-	probe := low + 3 + 1
+	// A message above the accepted window is logged once it is processed, after the pre-prepare above: a probe.
+	probe := low + 4*3 + 1
 	v.HandleMessage(3, prepareMsg(probe, "d", false))
 	f.logs.waitFor(t, fmt.Sprintf("2 got message from 3 with sequence %d but our sequence is %d", probe, low))
 	require.Zero(t, f.comm.broadcastCount(), "no prepare may be sent before the pre-prepare of sequence %d", low)
@@ -581,6 +583,45 @@ func TestViewFollowerPreparePrecondition(t *testing.T) {
 		require.Equal(t, expected.Digest(), prepare.GetPrepare().GetDigest())
 	}
 	require.Equal(t, []uint64{low, low + 1}, f.state.savedSequences())
+}
+
+// TestViewKeepsPrePreparesAboveWindow covers the kept sequences [low+W, low+4W]: a follower with depth 2 that
+// receives the pre-prepares of low, low+1 and low+2 processes the first two and keeps the third without
+// processing it (no prepare, no WAL record), and processes it as soon as low is delivered and the window
+// reaches it, with no further message from the leader.
+func TestViewKeepsPrePreparesAboveWindow(t *testing.T) {
+	f := newWindowView(2, 2)
+	v := f.view
+	v.Start()
+	defer v.Abort()
+
+	low := windowLow
+	proposals := make([]types.Proposal, 3)
+	for i := range proposals {
+		seq := low + uint64(i)
+		proposals[i] = windowProposal(seq, windowDecisionsFor(seq))
+		v.HandleMessage(windowLeader, prePrepareMsg(seq, proposals[i]))
+	}
+	for _, seq := range []uint64{low, low + 1} {
+		prepare := f.comm.nextBroadcast(t, "a prepare")
+		require.Equal(t, seq, prepare.GetPrepare().GetSeq())
+	}
+	// The third sequence is above the window: kept, not processed.
+	v.HandleMessage(3, prepareMsg(low+2, proposals[2].Digest(), false))
+	f.logs.waitFor(t, fmt.Sprintf("from 3 with seq %d", low+2))
+	require.Equal(t, 2, f.comm.broadcastCount())
+	require.Equal(t, []uint64{low, low + 1}, f.state.savedSequences())
+	require.Zero(t, f.logs.count("but our sequence is"))
+
+	// Delivering low moves the window to [low+1, low+3): the kept pre-prepare is processed.
+	f.prepareAndCommit(t, low, proposals[0].Digest(), 3, 4)
+	decision := f.decider.next(t, "a decision")
+	require.Equal(t, proposals[0], decision.proposal)
+	prepare := f.comm.nextBroadcast(t, "a prepare")
+	require.Equal(t, low+2, prepare.GetPrepare().GetSeq())
+	require.Equal(t, proposals[2].Digest(), prepare.GetPrepare().GetDigest())
+	require.Equal(t, []uint64{low, low + 1, low + 2}, f.state.savedSequences())
+	require.Zero(t, f.logs.count("dropping message"), "the kept pre-prepare must not count as a duplicate")
 }
 
 // TestViewLeaderResendsPrePrepares covers the pre-prepare resend (section 5): a leader with depth 2 broadcasts

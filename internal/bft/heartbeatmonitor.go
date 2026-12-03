@@ -72,6 +72,8 @@ type HeartbeatMonitor struct {
 	behindCounter                 uint64
 	numOfTicksBehindBeforeSyncing uint64
 	followerBehind                bool
+	// PipelineDepth is the pipeline depth of the views this monitor watches; 0 and 1 are the sequential view.
+	PipelineDepth uint64
 }
 
 // NewHeartbeatMonitor creates a new HeartbeatMonitor
@@ -231,12 +233,16 @@ func (hm *HeartbeatMonitor) handleHeartBeat(sender uint64, hb *smartbftprotos.He
 
 	active, ourSeq := hm.viewActive(hb)
 	if active && !artificial {
-		if ourSeq+1 < hb.GetSeq() {
+		// A follower behind the leader by no more than the sequences it accepts messages for holds what it
+		// needs to catch up, and syncs only if it stays behind without progress; further behind than that it
+		// syncs right away. With depth 1 that is one sequence, and above it see acceptDepth.
+		behindAtMost := acceptDepth(hm.PipelineDepth)
+		if ourSeq+behindAtMost < hb.GetSeq() {
 			hm.logger.Debugf("Heartbeat sequence is bigger than expected, leader's sequence is %d and ours is %d, syncing and ignoring", hb.GetSeq(), ourSeq)
 			hm.handler.Sync()
 			return
 		}
-		if ourSeq+1 == hb.GetSeq() {
+		if ourSeq < hb.GetSeq() {
 			hm.followerBehind = true
 			hm.logger.Debugf("Our sequence is behind the heartbeat sequence, leader's sequence is %d and ours is %d", hb.GetSeq(), ourSeq)
 			if ourSeq > hm.behindSeq {
