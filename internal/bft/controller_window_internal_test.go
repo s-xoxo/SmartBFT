@@ -27,11 +27,13 @@ type fakeView struct {
 	restored uint64
 	// barrierRestored is what BarrierRestored reports
 	barrierRestored bool
-	abortChan       chan struct{}
-	stopOnce        sync.Once
-	mu              sync.Mutex
-	proposed        []types.Proposal
-	metadata        int
+	// last is what LastProposal reports: the last proposal made, or the one a test starts the view with
+	last      *types.Proposal
+	abortChan chan struct{}
+	stopOnce  sync.Once
+	mu        sync.Mutex
+	proposed  []types.Proposal
+	metadata  int
 }
 
 func newFakeView(leader uint64) *fakeView {
@@ -42,6 +44,13 @@ func (v *fakeView) Propose(proposal types.Proposal) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.proposed = append(v.proposed, proposal)
+	v.last = &proposal
+}
+
+func (v *fakeView) LastProposal() *types.Proposal {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.last
 }
 
 func (v *fakeView) Start() {}

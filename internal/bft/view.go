@@ -126,9 +126,12 @@ type View struct {
 	restoredCount uint64
 	// barrierRestored is set when one of them is a barrier (it is then the only one).
 	barrierRestored bool
-	// seqLock guards ProposalSequence, DecisionsInView and head between the view goroutine, which
-	// writes them, and the leader's proposer goroutine, which reads them in GetMetadata and Propose.
+	// seqLock guards ProposalSequence, DecisionsInView, head and lastProposal between the view goroutine,
+	// which writes them, and the leader's proposer goroutine, which reads them in GetMetadata and Propose.
 	seqLock sync.Mutex
+	// lastProposal is the proposal of head-1 if this view holds it: the last one the leader proposed, or
+	// before any the highest of the proposals in flight the view started with. Guarded by seqLock.
+	lastProposal *types.Proposal
 	// head is the next sequence the leader proposes; ProposalSequence <= head <= ProposalSequence + W.
 	// A follower keeps head == ProposalSequence.
 	head uint64
@@ -269,6 +272,7 @@ func (v *View) setup() {
 	// the sends also give up when the view is aborted, so the capacity is not load-bearing.
 	v.verifiedSigs = make(chan verifiedSig, int(v.N)*(2*int(v.depth())+2))
 	v.head = v.ProposalSequence
+	v.lastProposal = nil
 
 	switch {
 	case len(v.restored) > 0:
@@ -293,6 +297,7 @@ func (v *View) setup() {
 			}
 		}
 		v.head = v.restored[len(v.restored)-1].seq + 1
+		v.lastProposal = v.restored[len(v.restored)-1].proposal
 		v.restoredCount = uint64(len(v.restored))
 		v.restored = nil
 	case v.Phase == PROPOSED || v.Phase == PREPARED:
@@ -308,6 +313,7 @@ func (v *View) setup() {
 			slot.phase = slotPrepared
 		}
 		v.head = v.ProposalSequence + 1
+		v.lastProposal = v.inFlightProposal
 		v.restoredCount = 1
 	default:
 		v.restoredCount = 0
@@ -639,6 +645,15 @@ func (v *View) BarrierRestored() bool {
 	return v.barrierRestored
 }
 
+// LastProposal returns the last proposal of the view, which the next one the leader proposes follows: the
+// last one it proposed, or before any the highest of the proposals in flight the view started with. It is not
+// forgotten when it is delivered: the proposer may run before the delivery ends, and cannot tell.
+func (v *View) LastProposal() *types.Proposal {
+	v.seqLock.Lock()
+	defer v.seqLock.Unlock()
+	return v.lastProposal
+}
+
 // RestoredCount returns how many proposals in flight the view started with: restored from the WAL, or the
 // one carried over by a view change. The leader issues that many tokens less (R1).
 func (v *View) RestoredCount() uint64 {
@@ -886,10 +901,25 @@ func (v *View) stepCommits(slot *seqState) {
 	v.onCommitQuorum(slot)
 }
 
+// applicationVerify has the application verify the proposal of the given sequence. The lowest undelivered
+// sequence follows the last delivered proposal, which the application knows. With a pipeline depth above one a
+// higher sequence follows a proposal that is still in flight, so a verifier that can be told the proposal it
+// follows (api.PipelineVerifier) is told that one: by the prefix rule it was verified here before this one.
+func (v *View) applicationVerify(seq uint64, proposal types.Proposal) ([]types.RequestInfo, error) {
+	if v.depth() > 1 && seq > v.ProposalSequence {
+		if verifier, ok := v.Verifier.(api.PipelineVerifier); ok {
+			if prev := v.slots[seq-1]; prev != nil && prev.proposal != nil {
+				return verifier.VerifyProposalAfter(proposal, *prev.proposal)
+			}
+		}
+	}
+	return v.Verifier.VerifyProposal(proposal)
+}
+
 // verifyProposal verifies a proposal that was pre-prepared for the given sequence.
 func (v *View) verifyProposal(seq uint64, proposal types.Proposal, prevCommits []*protos.Signature) ([]types.RequestInfo, error) {
 	// Verify proposal has correct structure and contains authorized requests.
-	requests, err := v.Verifier.VerifyProposal(proposal)
+	requests, err := v.applicationVerify(seq, proposal)
 	if err != nil {
 		v.Logger.Warnf("Received bad proposal: %v", err)
 		return nil, err
@@ -1338,6 +1368,7 @@ func (v *View) Propose(proposal types.Proposal) {
 	v.seqLock.Lock()
 	seq := v.head
 	v.head++
+	v.lastProposal = &proposal
 	v.seqLock.Unlock()
 	msg := &protos.Message{
 		Content: &protos.Message_PrePrepare{
