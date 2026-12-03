@@ -722,3 +722,23 @@ type IntDoubleByte struct {
 type IntDoubleBytes struct {
 	A []IntDoubleByte
 }
+
+// storedWindows is how many windows of sequences above its low watermark a node keeps messages for, at a
+// depth above one. A follower delivers a sequence only once it holds a commit quorum for it, while the leader
+// moves on with the quorum of the other nodes, so up to f followers may fall behind the leader's low watermark
+// by more than one delivery; the pre-prepares the leader sends then are above the follower's processing
+// window, and dropping them would leave the follower waiting for a resend or a sync. Keeping them, as PBFT
+// keeps the messages up to its high watermark, lets the follower process them as soon as its own window
+// reaches them. A sequence is still processed only inside [low, low+W), so the prefix rule of the window is
+// not affected.
+const storedWindows = 4
+
+// acceptDepth returns how far above its low watermark a node with the given pipeline depth accepts messages,
+// and so how far behind the leader a follower may be while it still holds everything it needs to catch up:
+// one sequence with depth 1 (the next sequence, as it always was), storedWindows windows above that.
+func acceptDepth(depth uint64) uint64 {
+	if depth <= 1 {
+		return 1
+	}
+	return storedWindows * depth
+}

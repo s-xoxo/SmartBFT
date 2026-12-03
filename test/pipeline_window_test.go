@@ -7,6 +7,7 @@ package test
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -459,4 +460,145 @@ func TestPipelineRestartAfterDeliveryStartsClean(t *testing.T) {
 	require.Equal(t, 1, c.logs.count(1, "Deciding on seq"), "three proposals must be in flight before any decision after the restart")
 	release()
 	requireIdenticalInOrder(t, c.collect(3), 2)
+}
+
+// laggingHandler hands a node the prepares and commits of some of its peers late, by a number of sequences:
+// a vote for sequence s from such a peer is passed on only once that peer sent a vote for sequence s+lag.
+// The in-memory network delivers in one global order, while real links are one stream per peer and a slow
+// node may read the leader's stream ahead of the others'. This reproduces what that does to a follower: the
+// votes it needs to deliver trail the leader's pre-prepares by lag sequences, so the leader, which moves on
+// with the other followers, is that far ahead of it. A vote such a peer sends again (its answer to a late
+// vote of this node) travels on the same late stream behind the first one, so it is redundant and dropped.
+type laggingHandler struct {
+	handler
+	lag   uint64
+	peers map[uint64]bool
+
+	mu      sync.Mutex
+	held    map[uint64][]heldVote
+	seen    map[seenVote]bool
+	flushed bool
+}
+
+type seenVote struct {
+	sender, seq uint64
+	commit      bool
+}
+
+type heldVote struct {
+	sender, seq uint64
+	msg         *smartbftprotos.Message
+}
+
+func (h *laggingHandler) HandleMessage(sender uint64, m *smartbftprotos.Message) {
+	var seq uint64
+	switch {
+	case m.GetPrepare() != nil:
+		seq = m.GetPrepare().GetSeq()
+	case m.GetCommit() != nil:
+		seq = m.GetCommit().GetSeq()
+	default:
+		h.handler.HandleMessage(sender, m)
+		return
+	}
+
+	h.mu.Lock()
+	if !h.peers[sender] {
+		h.mu.Unlock()
+		h.handler.HandleMessage(sender, m)
+		return
+	}
+	vote := seenVote{sender: sender, seq: seq, commit: m.GetCommit() != nil}
+	if h.seen[vote] {
+		h.mu.Unlock()
+		return
+	}
+	h.seen[vote] = true
+	if h.flushed {
+		h.mu.Unlock()
+		h.handler.HandleMessage(sender, m)
+		return
+	}
+	queue := h.held[sender]
+	queue = append(queue, heldVote{sender: sender, seq: seq, msg: m})
+	var ready []*smartbftprotos.Message
+	for len(queue) > 0 && queue[0].seq+h.lag <= seq {
+		ready = append(ready, queue[0].msg)
+		queue = queue[1:]
+	}
+	h.held[sender] = queue
+	h.mu.Unlock()
+
+	for _, msg := range ready {
+		h.handler.HandleMessage(sender, msg)
+	}
+}
+
+// flush passes on everything held, in the order of the sequences, and stops holding.
+func (h *laggingHandler) flush() {
+	h.mu.Lock()
+	h.flushed = true
+	var held []heldVote
+	for _, queue := range h.held {
+		held = append(held, queue...)
+	}
+	h.held = nil
+	h.mu.Unlock()
+
+	sort.SliceStable(held, func(i, j int) bool { return held[i].seq < held[j].seq })
+	for _, vote := range held {
+		h.handler.HandleMessage(vote.sender, vote.msg)
+	}
+}
+
+// TestPipelineFollowerBehindKeepsUp covers a follower that trails the leader by more than one delivery. With
+// depth 4, node 4 gets the votes of nodes 2 and 3 eight sequences late, so when the votes for its lowest
+// sequence arrive the leader has proposed eight sequences above it, twice node 4's window of four. Node 4
+// keeps them, processes each as its window reaches it, and delivers every record in order without dropping a
+// message and without a sync.
+func TestPipelineFollowerBehindKeepsUp(t *testing.T) {
+	t.Parallel()
+	const (
+		depth    = 4
+		lag      = 2 * depth
+		rounds   = 6
+		perRound = 8
+	)
+	c := newWindowCluster(t, depth, nil)
+	defer c.network.Shutdown()
+
+	node := c.network.GetByID(4)
+	node.Lock()
+	lagging := &laggingHandler{
+		handler: node.h,
+		lag:     lag,
+		peers:   map[uint64]bool{2: true, 3: true},
+		held:    make(map[uint64][]heldVote),
+		seen:    make(map[seenVote]bool),
+	}
+	node.h = lagging
+	node.Unlock()
+	syncsAtStart := c.logs.count(4, "Synchronizer returned")
+
+	for range rounds {
+		c.submit(perRound)
+		c.collectFrom([]int{1, 2, 3}, perRound, time.Minute)
+	}
+	total := rounds * perRound
+	// Node 4 delivered what the votes that got through allow, and nothing of the last sequences.
+	behind := len(c.nodes[3].Delivered)
+	require.Less(t, behind, total-lag+1, "node 4 must trail the others while the votes are held")
+
+	lagging.flush()
+	c.collectFrom([]int{4}, total, time.Minute)
+
+	records := make([][]*AppRecord, len(c.nodes))
+	for i := range c.nodes {
+		records[i] = c.deliveredSoFar(i + 1)
+		require.Len(t, records[i], total)
+	}
+	requireIdenticalInOrder(t, records, 1)
+	require.Zero(t, c.logs.count(4, "but our sequence is"), "node 4 dropped a message outside its window")
+	require.Zero(t, c.logs.count(4, "dropping message"), "node 4 dropped a pre-prepare")
+	require.Equal(t, syncsAtStart, c.logs.count(4, "Synchronizer returned"), "node 4 must catch up without a sync")
 }

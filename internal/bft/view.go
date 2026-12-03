@@ -222,6 +222,13 @@ func (v *View) depth() uint64 {
 	return v.PipelineDepth
 }
 
+// acceptDepth returns how far above the low watermark a message is accepted, so that [low, low+acceptDepth]
+// is the accepted window: with depth 1 it is the next sequence, as it always was, and above that it is
+// storedWindows windows, the first of them processed and the rest kept until the window reaches them.
+func (v *View) acceptDepth() uint64 {
+	return acceptDepth(v.depth())
+}
+
 // expectedDecisions returns the DecisionsInView a proposal with the given sequence must carry.
 // The leader uses it for the sequence it proposes next and a follower for the sequence it verifies,
 // and the two agree because ProposalSequence and DecisionsInView always advance together.
@@ -366,11 +373,12 @@ func (v *View) processMsg(sender uint64, m *protos.Message) {
 	}
 
 	// Route by sequence, relative to the low watermark (the lowest undelivered sequence) and the depth W:
-	//   [low-W, low)   delivered: answer with the prepare or commit sent, to help a lagging node catch up
-	//   [low, low+W]   accepted: W sequences are processed, and one more is kept, since a follower may be
-	//                  one delivery behind the leader (the "next" sequence of the sequential view)
-	//   anything else  too old or too far ahead: find out whether we need to sync
-	// With W=1 this is: the previous sequence, the current and the next one, and the rest.
+	//   [low-W, low)    delivered: answer with the prepare or commit sent, to help a lagging node catch up
+	//   [low, low+W)    processed: the window of this node
+	//   [low+W, low+A]  kept: a follower behind the leader receives the pre-prepares and votes of sequences
+	//                   above its own window, and holds them until the window reaches them (see acceptDepth)
+	//   anything else   too old or too far ahead: find out whether we need to sync
+	// With W=1 this is: the previous sequence, the current one, the next one (A=1), and the rest.
 	low, depth := v.ProposalSequence, v.depth()
 	if msgProposalSeq < low && low-msgProposalSeq <= depth {
 		v.handlePrevSeqMessage(msgProposalSeq, sender, m)
@@ -378,7 +386,7 @@ func (v *View) processMsg(sender uint64, m *protos.Message) {
 	}
 
 	v.Logger.Debugf("%d got message %s from %d with seq %d", v.SelfID, MsgToString(m), sender, msgProposalSeq)
-	if msgProposalSeq < low || msgProposalSeq > low+depth {
+	if msgProposalSeq < low || msgProposalSeq > low+v.acceptDepth() {
 		v.Logger.Infof("%d got message from %d with sequence %d but our sequence is %d", v.SelfID, sender, msgProposalSeq, v.ProposalSequence)
 		v.discoverIfSyncNeeded(sender, m)
 		return
