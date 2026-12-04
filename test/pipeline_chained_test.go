@@ -135,7 +135,7 @@ func TestPipelineChainedViewChange(t *testing.T) {
 	release()
 	c.stopHeartbeats(1)
 	for _, n := range []uint64{1, 2, 3, 4} {
-		c.logs.waitFor(t, n, "Starting view with number 1, sequence 4")
+		c.logs.waitFor(t, n, "Starting view with number 1, sequence 1,")
 	}
 	records := c.collectFrom([]int{1, 2, 3, 4}, 3, 60*time.Second)
 

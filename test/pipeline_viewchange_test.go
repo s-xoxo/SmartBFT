@@ -145,9 +145,9 @@ func (c *viewChangeCluster) prepareWithoutCommits(t *testing.T, leader int, prep
 }
 
 // TestMultiInFlightThenViewChange covers the prefix recovery: three proposals are prepared everywhere but not
-// committed when the leader falls silent. The new view commits all three through its in-flight views, in order,
-// every node reports three in its view data, and every node delivers them identically before the new leader's
-// own proposals.
+// committed when the leader falls silent. The new view starts at the first of them, with the three carried, and
+// decides all three in order, every node reports three in its view data, and every node delivers them identically
+// before the new leader's own proposals.
 func TestMultiInFlightThenViewChange(t *testing.T) {
 	c := newViewChangeCluster(t, nil, nil)
 	defer c.shutdown()
@@ -157,10 +157,11 @@ func TestMultiInFlightThenViewChange(t *testing.T) {
 	c.stopHeartbeats(1)
 
 	for _, n := range []uint64{1, 2, 3, 4} {
+		c.logs.waitFor(t, n, fmt.Sprintf("Node %d starts view 1 at sequence 1 with a carried proposal", n))
+		c.logs.waitFor(t, n, "Starting view with number 1, sequence 1,")
 		for seq := 1; seq <= 3; seq++ {
-			c.logs.waitFor(t, n, fmt.Sprintf("In-flight view 0 with latest sequence %d has committed a decision", seq))
+			c.logs.waitFor(t, n, fmt.Sprintf("Deciding on seq %d", seq))
 		}
-		c.logs.waitFor(t, n, "Starting view with number 1, sequence 4")
 		require.Positive(t, c.logs.count(n, "reports 3 proposals in flight in its view data for view 1"), "node %d must report its three prepared proposals", n)
 	}
 	requireIdenticalInOrder(t, c.collectFrom([]int{1, 2, 3, 4}, 3, 60*time.Second), 1)
@@ -186,7 +187,7 @@ func TestMultiInFlightThenLeaderDisconnect(t *testing.T) {
 		c.nodes[n-1].Submit(Request{ID: strconv.Itoa(c.nextID), ClientID: "alice"})
 	}
 	for _, n := range []uint64{2, 3, 4} {
-		c.logs.waitFor(t, n, "Starting view with number 1, sequence 4")
+		c.logs.waitFor(t, n, "Starting view with number 1, sequence 1,")
 	}
 	// The three recovered proposals and the request that triggered the change, with no further view change.
 	requireIdenticalInOrder(t, c.collectFrom([]int{2, 3, 4}, 4, 60*time.Second), 1)
@@ -209,7 +210,7 @@ func TestRepeatedLeaderChangesKeepDecisions(t *testing.T) {
 	release()
 	c.stopHeartbeats(1)
 	for _, n := range []uint64{1, 2, 3, 4} {
-		c.logs.waitFor(t, n, "Starting view with number 1, sequence 4")
+		c.logs.waitFor(t, n, "Starting view with number 1, sequence 1,")
 	}
 	firstRound := c.collectFrom([]int{1, 2, 3, 4}, 3, 60*time.Second)
 	requireIdenticalInOrder(t, firstRound, 1)
@@ -221,7 +222,7 @@ func TestRepeatedLeaderChangesKeepDecisions(t *testing.T) {
 	release()
 	c.stopHeartbeats(2)
 	for _, n := range []uint64{1, 2, 3, 4} {
-		c.logs.waitFor(t, n, "Starting view with number 2, sequence 9")
+		c.logs.waitFor(t, n, "Starting view with number 2, sequence 6,")
 	}
 	secondRound := c.collectFrom([]int{1, 2, 3, 4}, 3, 60*time.Second)
 	requireIdenticalInOrder(t, secondRound, 6)
@@ -297,7 +298,7 @@ func TestPipelineRestartThenViewChangeCarriesRestored(t *testing.T) {
 	release()
 	c.stopHeartbeats(1)
 	for _, n := range []uint64{1, 2, 3, 4} {
-		c.logs.waitFor(t, n, "Starting view with number 1, sequence 3")
+		c.logs.waitFor(t, n, "Starting view with number 1, sequence 1,")
 	}
 	require.Positive(t, c.logs.count(4, "reports 2 proposals in flight in its view data for view 1"), "the restored proposals must be in the restarted node's view data")
 	requireIdenticalInOrder(t, c.collectFrom([]int{1, 2, 3, 4}, 2, 60*time.Second), 1)
@@ -327,7 +328,7 @@ func TestRestartDuringViewChangeReportsPrefix(t *testing.T) {
 	c.logs.waitFor(t, 4, "reports 3 proposals in flight in its view data for view 1")
 
 	for _, n := range []uint64{1, 2, 3, 4} {
-		c.logs.waitFor(t, n, "Starting view with number 1, sequence 4")
+		c.logs.waitFor(t, n, "Starting view with number 1, sequence 1,")
 	}
 	requireIdenticalInOrder(t, c.collectFrom([]int{1, 2, 3, 4}, 3, 60*time.Second), 1)
 }
