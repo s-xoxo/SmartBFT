@@ -361,6 +361,7 @@ func (c *Consensus) proposalMaker() *algorithm.ProposalMaker {
 		PrePrepareResendInterval: c.prePrepareResendInterval(),
 		Barrier:                  c.PipelineBarrier,
 		AdaptiveDepth:            c.Config.AdaptiveDepth,
+		Backlog:                  c.controller.Backlog,
 	}
 }
 
@@ -459,6 +460,7 @@ func (c *Consensus) createComponents() {
 		DecisionsPerLeader: c.Config.DecisionsPerLeader,
 		PipelineDepth:      c.Config.EffectivePipelineDepth(),
 		Barrier:            c.PipelineBarrier,
+		Backlog:            algorithm.NewMessageBacklog(c.Config.EffectivePipelineDepth()),
 		Verifier:           c.Verifier,
 		Logger:             c.Logger,
 		Assembler:          c.Assembler,

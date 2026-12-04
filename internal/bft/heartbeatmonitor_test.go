@@ -470,7 +470,9 @@ func TestFollowerBehindPipelined(t *testing.T) {
 		{name: "depth 1, two behind", depth: 1, leaderSeq: 11, syncs: 1},
 		{name: "depth 4, two behind", depth: 4, leaderSeq: 11, syncs: 0},
 		{name: "depth 4, sixteen behind", depth: 4, leaderSeq: 25, syncs: 0},
-		{name: "depth 4, seventeen behind", depth: 4, leaderSeq: 26, syncs: 1},
+		{name: "depth 4, seventeen behind", depth: 4, leaderSeq: 26, syncs: 0},
+		{name: "depth 4, sixty-four behind", depth: 4, leaderSeq: 73, syncs: 0},
+		{name: "depth 4, sixty-five behind", depth: 4, leaderSeq: 74, syncs: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			basicLog, err := zap.NewDevelopment()
