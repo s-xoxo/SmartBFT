@@ -455,8 +455,8 @@ type staticPoolStats struct {
 	age  time.Duration
 }
 
-func (p *staticPoolStats) Size() int                { return p.size }
-func (p *staticPoolStats) OldestAge() time.Duration { return p.age }
+func (p *staticPoolStats) Waiting() int                    { return p.size }
+func (p *staticPoolStats) OldestWaitingAge() time.Duration { return p.age }
 
 func TestViewChanged(t *testing.T) {
 	basicLog, err := zap.NewDevelopment()

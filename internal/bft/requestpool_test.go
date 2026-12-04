@@ -676,7 +676,8 @@ func TestReqPoolSizeBytesMetric(t *testing.T) {
 }
 
 // TestReqPoolSizeGetters makes sure the lock-free Size and SizeBytes mirrors follow every addition and removal,
-// including Close, and that OldestAge reports the age of the request at the front of the queue.
+// including Close, and that Waiting and OldestWaitingAge report the count and the oldest age of the requests that are
+// not reserved.
 func TestReqPoolSizeGetters(t *testing.T) {
 	basicLog, err := zap.NewDevelopment()
 	require.NoError(t, err)
@@ -690,20 +691,34 @@ func TestReqPoolSizeGetters(t *testing.T) {
 
 	require.Equal(t, 0, pool.Size())
 	require.Zero(t, pool.SizeBytes())
-	require.Zero(t, pool.OldestAge())
+	require.Zero(t, pool.OldestWaitingAge())
 
 	require.NoError(t, pool.Submit(byteReq1))
 	require.Equal(t, 1, pool.Size())
 	require.Equal(t, uint64(len(byteReq1)), pool.SizeBytes())
 	time.Sleep(20 * time.Millisecond)
-	age1 := pool.OldestAge()
+	age1 := pool.OldestWaitingAge()
 	require.GreaterOrEqual(t, age1, 20*time.Millisecond)
 
 	// The second request is younger; the oldest is still the first one.
 	require.NoError(t, pool.Submit(byteReq2))
 	require.Equal(t, 2, pool.Size())
 	require.Equal(t, uint64(len(byteReq1)+len(byteReq2)), pool.SizeBytes())
-	require.GreaterOrEqual(t, pool.OldestAge(), age1)
+	require.GreaterOrEqual(t, pool.OldestWaitingAge(), age1)
+
+	require.Equal(t, 2, pool.Waiting())
+
+	// A reserved request is part of a proposal in flight: it stays in the pool but it is not waiting any more.
+	pool.Reserve([]types.RequestInfo{{ID: "1", ClientID: "1"}})
+	require.Equal(t, 2, pool.Size())
+	require.Equal(t, 1, pool.Waiting())
+	require.Less(t, pool.OldestWaitingAge(), age1)
+	pool.Reserve([]types.RequestInfo{{ID: "2", ClientID: "2"}})
+	require.Zero(t, pool.Waiting())
+	require.Zero(t, pool.OldestWaitingAge())
+	pool.UnreserveAll()
+	require.Equal(t, 2, pool.Waiting())
+	require.GreaterOrEqual(t, pool.OldestWaitingAge(), age1)
 
 	// A duplicate changes nothing.
 	require.ErrorIs(t, pool.Submit(byteReq1), bft.ErrReqAlreadyExists)
@@ -714,7 +729,7 @@ func TestReqPoolSizeGetters(t *testing.T) {
 	require.NoError(t, pool.RemoveRequest(types.RequestInfo{ID: "1", ClientID: "1"}))
 	require.Equal(t, 1, pool.Size())
 	require.Equal(t, uint64(len(byteReq2)), pool.SizeBytes())
-	require.Less(t, pool.OldestAge(), age1)
+	require.Less(t, pool.OldestWaitingAge(), age1)
 
 	// Removing a request that is not there changes nothing.
 	require.Error(t, pool.RemoveRequest(types.RequestInfo{ID: "1", ClientID: "1"}))
@@ -723,7 +738,8 @@ func TestReqPoolSizeGetters(t *testing.T) {
 	// Close empties the pool: the count mirror follows (bytes are not accounted by Close, as before).
 	pool.Close()
 	require.Equal(t, 0, pool.Size())
-	require.Zero(t, pool.OldestAge())
+	require.Zero(t, pool.Waiting())
+	require.Zero(t, pool.OldestWaitingAge())
 }
 
 // TestReqPoolSizeMirrorUnderConcurrency makes sure the Size mirror agrees with the pool after concurrent
