@@ -118,6 +118,9 @@ type View struct {
 	// view started; the view reads a sequence from it when its accepted window reaches it. nil with a depth
 	// of one.
 	Backlog *MessageBacklog
+	// InFlight is what this node has in flight, to refuse a second proposal for a sequence of this view;
+	// not used with a depth of one.
+	InFlight *InFlightData
 	// Runtime
 	backlogNext           uint64 // the lowest sequence not read from the backlog yet
 	lastVotedProposalByID map[uint64]*protos.Commit
@@ -302,7 +305,8 @@ func (v *View) setup() {
 			if r.commit != nil {
 				slot.phase = slotPrepared
 			}
-			if v.SelfID == v.LeaderID {
+			if v.SelfID == v.LeaderID || v.depth() > 1 {
+				// A follower of a pipelined view keeps it too, to recognise the one its leader sends again.
 				slot.prePrepare = r.prePrepare()
 			}
 			if v.isBarrier(slot) {
@@ -810,9 +814,19 @@ func (v *View) processProposal(slot *seqState) bool {
 		return false
 	}
 
+	seq := slot.seq
+	if v.depth() > 1 && v.InFlight.conflicts(v.Number, seq, proposal.Digest()) {
+		// This node already holds another proposal of this view for the sequence, from an instance of the view
+		// that ended (a sync restarts the view with the same number). It may have signed a commit for that
+		// one, so it neither prepares a second proposal nor forgets the first.
+		v.Logger.Warnf("%d received from %d a second proposal for sequence %d of view %d", v.SelfID, v.LeaderID, seq, v.Number)
+		v.FailureDetector.Complain(v.Number, false)
+		v.stop()
+		return false
+	}
+
 	v.MetricsView.CountTxsInBatch.Set(float64(len(requests)))
 
-	seq := slot.seq
 	v.recordPrePrepareBegin(seq)
 
 	prepareMessage := v.createPrepare(seq, proposal)

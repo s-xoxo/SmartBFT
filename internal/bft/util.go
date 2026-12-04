@@ -191,6 +191,11 @@ func computeQuorum(n uint64) (q int, f int) {
 // and that is the lowest undelivered sequence. With a single entry (the sequential case) the
 // getters return that entry, exactly as before.
 type InFlightData struct {
+	// KeepEvidence makes what this node recorded about a proposal last for as long as the proposal is in
+	// flight (set with a pipeline depth above one): storing the same proposal again keeps its prepared flag,
+	// and a view that restarts with the same number takes the proposals over instead of forgetting them.
+	KeepEvidence bool
+
 	lock    sync.RWMutex
 	entries map[uint64]*inFlightProposalData
 }
@@ -198,6 +203,10 @@ type InFlightData struct {
 type inFlightProposalData struct {
 	proposal *types.Proposal
 	prepared bool
+	// The records the proposal and its prepared flag came from, when a view wrote them (a proposal carried
+	// by a view change has none): what a view that restarts with the same number needs to take it over.
+	proposed *protos.ProposedRecord
+	commit   *protos.Message
 }
 
 // lowest returns the entry with the lowest sequence, or nil if there is none. Call under the lock.
@@ -266,6 +275,8 @@ func (ifp *InFlightData) StoreProposal(prop types.Proposal) {
 }
 
 // StoreProposalAt stores an in-flight proposal under the given sequence, replacing an entry with that sequence.
+// With KeepEvidence the entry stays as it is when it already holds this very proposal: a view that restarted
+// processes the pre-prepare again, and what the node signed for it before is still what it owes a view change.
 func (ifp *InFlightData) StoreProposalAt(seq uint64, prop types.Proposal) {
 	p := prop
 
@@ -275,7 +286,102 @@ func (ifp *InFlightData) StoreProposalAt(seq uint64, prop types.Proposal) {
 	if ifp.entries == nil {
 		ifp.entries = make(map[uint64]*inFlightProposalData)
 	}
+	if existing, exists := ifp.entries[seq]; exists && ifp.KeepEvidence && existing.proposal.Digest() == p.Digest() {
+		return
+	}
 	ifp.entries[seq] = &inFlightProposalData{proposal: &p}
+}
+
+// attachProposed keeps the record of the pre-prepare next to the proposal stored under the sequence.
+func (ifp *InFlightData) attachProposed(seq uint64, proposed *protos.ProposedRecord) {
+	ifp.lock.Lock()
+	defer ifp.lock.Unlock()
+
+	if entry, exists := ifp.entries[seq]; exists {
+		entry.proposed = proposed
+	}
+}
+
+// attachCommit keeps this node's commit next to the prepared proposal stored under the commit's sequence.
+func (ifp *InFlightData) attachCommit(commit *protos.Message) {
+	ifp.lock.Lock()
+	defer ifp.lock.Unlock()
+
+	if entry, exists := ifp.entries[commit.GetCommit().GetSeq()]; exists && entry.prepared {
+		entry.commit = commit
+	}
+}
+
+// conflicts tells whether a proposal of the given view is in flight under the sequence and is another one
+// than the proposal with the given digest. A view has one proposal per sequence, so a second one is either
+// a leader that proposed twice or a view that restarted and lost what it had proposed.
+func (ifp *InFlightData) conflicts(view, seq uint64, digest string) bool {
+	if ifp == nil {
+		return false
+	}
+	ifp.lock.RLock()
+	defer ifp.lock.RUnlock()
+
+	entry, exists := ifp.entries[seq]
+	if !exists || entry.proposal.Digest() == digest {
+		return false
+	}
+	md := &protos.ViewMetadata{}
+	return proto.Unmarshal(entry.proposal.Metadata, md) == nil && md.GetViewId() == view && md.GetLatestSequence() == seq
+}
+
+// restartSlots returns what a view that restarts with the same number takes over from the instance it
+// replaces: the proposals of that view in flight from the given sequence on, as long as they are contiguous
+// and were recorded by a view, at most depth of them. The requests of the slots are left to the caller.
+func (ifp *InFlightData) restartSlots(view, from, depth uint64) []*restoredSlot {
+	if ifp == nil {
+		return nil
+	}
+	ifp.lock.RLock()
+	defer ifp.lock.RUnlock()
+
+	var slots []*restoredSlot
+	for seq := from; seq < from+depth; seq++ {
+		entry, exists := ifp.entries[seq]
+		if !exists || entry.proposed == nil {
+			break
+		}
+		md := &protos.ViewMetadata{}
+		if proto.Unmarshal(entry.proposal.Metadata, md) != nil || md.GetViewId() != view || md.GetLatestSequence() != seq {
+			break
+		}
+		slot := &restoredSlot{
+			seq:             seq,
+			view:            view,
+			decisionsInView: md.GetDecisionsInView(),
+			proposal:        entry.proposal,
+			proposed:        entry.proposed,
+		}
+		if entry.prepared {
+			slot.commit = entry.commit
+		}
+		slots = append(slots, slot)
+	}
+	return slots
+}
+
+// proposalsFrom returns up to count proposals in flight, from the given sequence on and contiguous.
+func (ifp *InFlightData) proposalsFrom(from, count uint64) []types.Proposal {
+	if ifp == nil {
+		return nil
+	}
+	ifp.lock.RLock()
+	defer ifp.lock.RUnlock()
+
+	var proposals []types.Proposal
+	for seq := from; seq < from+count; seq++ {
+		entry, exists := ifp.entries[seq]
+		if !exists {
+			break
+		}
+		proposals = append(proposals, *entry.proposal)
+	}
+	return proposals
 }
 
 // StorePrepares stores alongside the already stored in-flight proposal of the given sequence that it is prepared.
@@ -304,7 +410,7 @@ func (ifp *InFlightData) StorePrepares(view, seq uint64) bool {
 		}
 	}
 
-	ifp.entries[seq] = &inFlightProposalData{proposal: entry.proposal, prepared: true}
+	ifp.entries[seq] = &inFlightProposalData{proposal: entry.proposal, prepared: true, proposed: entry.proposed, commit: entry.commit}
 	return true
 }
 
@@ -421,6 +527,14 @@ type ProposalMaker struct {
 	// Backlog is where a view with a depth above one finds the messages of the sequences above the ones it
 	// accepts, and those that arrived before it started; nil with a depth of one.
 	Backlog *MessageBacklog
+	// InFlight is what a view with a depth above one takes its proposals over from when it restarts with
+	// the same number, and checks a pre-prepare against; not used with a depth of one.
+	InFlight *InFlightData
+
+	// The view and the leader of the last proposer built, to recognise a view that restarts.
+	built      bool
+	lastView   uint64
+	lastLeader uint64
 }
 
 // NewProposer returns a new view
@@ -455,6 +569,7 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 		Barrier:                  pm.Barrier,
 		AdaptiveDepth:            pm.AdaptiveDepth,
 		Backlog:                  pm.Backlog,
+		InFlight:                 pm.InFlight,
 	}
 
 	view.ViewSequences.Store(ViewSequence{
@@ -462,12 +577,17 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 		ProposalSeq: proposalSequence,
 	})
 
+	fromWAL := false
 	pm.restoreOnceFromWAL.Do(func() {
+		fromWAL = true
 		err := pm.State.Restore(view)
 		if err != nil {
 			pm.Logger.Panicf("Failed restoring view from WAL: %v", err)
 		}
 	})
+	if !fromWAL && pm.built && pm.lastView == viewNum && pm.lastLeader == leader {
+		pm.takeOverInFlight(view)
+	}
 
 	if proposalSequence > view.ProposalSequence {
 		view.ProposalSequence = proposalSequence
@@ -479,6 +599,8 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 		view.DecisionsInView = decisionsInView
 	}
 
+	pm.built, pm.lastView, pm.lastLeader = true, view.Number, leader
+
 	view.MetricsView.ViewNumber.Set(float64(view.Number))
 	view.MetricsView.LeaderID.Set(float64(view.LeaderID))
 	view.MetricsView.ProposalSequence.Set(float64(view.ProposalSequence))
@@ -486,6 +608,33 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 	view.MetricsView.Phase.Set(float64(view.Phase))
 
 	return view, view.Phase
+}
+
+// takeOverInFlight gives a view that restarts with the number and the leader of the one before it (after a
+// sync) the proposals that one had in flight from the view's first sequence on, as a restart of the node
+// restores them from the WAL. Without them the view would forget what this node signed: a leader would
+// propose other proposals for the same sequences, and a follower would accept another pre-prepare for a
+// sequence it already prepared. With a depth of one a restarted view starts empty, as it always did.
+func (pm *ProposalMaker) takeOverInFlight(view *View) {
+	if pm.PipelineDepth <= 1 || pm.InFlight == nil {
+		return
+	}
+	slots := pm.InFlight.restartSlots(view.Number, view.ProposalSequence, pm.PipelineDepth)
+	if len(slots) == 0 {
+		return
+	}
+	if slots[0].decisionsInView != view.DecisionsInView {
+		pm.Logger.Warnf("Not taking over the proposals in flight from sequence %d: the first one counts %d decisions in view %d, the view starts with %d",
+			view.ProposalSequence, slots[0].decisionsInView, view.Number, view.DecisionsInView)
+		return
+	}
+	for _, slot := range slots {
+		slot.requests = pm.Verifier.RequestsFromProposal(*slot.proposal)
+		view.recordPrePrepareBegin(slot.seq)
+	}
+	view.restored = slots
+	view.Phase = slots[0].phase()
+	pm.Logger.Infof("View %d restarts with %d proposals in flight, sequences %d to %d", view.Number, len(slots), slots[0].seq, slots[len(slots)-1].seq)
 }
 
 // ViewSequence indicates if a view is currently active and its current proposal sequence
