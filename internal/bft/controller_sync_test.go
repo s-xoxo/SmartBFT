@@ -6,6 +6,9 @@
 package bft
 
 import (
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,7 +115,7 @@ func TestSyncDecisionsInView(t *testing.T) {
 			Reconfig: types.ReconfigSync{InReplicatedDecisions: false},
 		})
 
-		viewNum, seq, decisions := c.sync()
+		viewNum, seq, decisions, _ := c.sync()
 
 		require.Equal(t, controllerView, viewNum, "view number should be preserved")
 		require.Equal(t, controllerSeq+1, seq, "proposal sequence should be controllerSeq+1")
@@ -140,25 +143,220 @@ func TestSyncDecisionsInView(t *testing.T) {
 			Reconfig: types.ReconfigSync{InReplicatedDecisions: false},
 		})
 
-		viewNum, seq, decisions := c.sync()
+		viewNum, seq, decisions, _ := c.sync()
 
 		require.Equal(t, controllerView, viewNum, "view number should be preserved")
 		require.Equal(t, controllerSeq+2, seq, "proposal sequence should be syncSeq+1")
 		require.Equal(t, syncDecisions+1, decisions,
 			"DecisionsInView should be latestDecisionDecisions+1 when sync returns higher height")
 	})
+
+	t.Run("higher_height_of_an_earlier_view", func(t *testing.T) {
+		// The decision was made before the view changed, or was carried into this view, so it doesn't count in the
+		// view, which keeps its decisions, not the decision's.
+		c := newController(t, types.SyncResponse{
+			Latest: types.Decision{
+				Proposal: types.Proposal{
+					Metadata: MarshalOrPanic(&protos.ViewMetadata{
+						LatestSequence:  controllerSeq + 1,
+						ViewId:          controllerView - 1,
+						DecisionsInView: 1,
+					}),
+				},
+			},
+		})
+
+		viewNum, seq, decisions, _ := c.sync()
+
+		require.Equal(t, controllerView, viewNum)
+		require.Equal(t, controllerSeq+2, seq)
+		require.Equal(t, controllerDecisions+1, decisions)
+	})
+
+	t.Run("same_height_of_an_earlier_view", func(t *testing.T) {
+		// Nothing new to report.
+		c := newController(t, types.SyncResponse{
+			Latest: types.Decision{
+				Proposal: types.Proposal{
+					Metadata: MarshalOrPanic(&protos.ViewMetadata{
+						LatestSequence:  controllerSeq,
+						ViewId:          controllerView - 1,
+						DecisionsInView: controllerDecisions,
+					}),
+				},
+			},
+		})
+
+		viewNum, seq, decisions, _ := c.sync()
+
+		require.Zero(t, viewNum)
+		require.Zero(t, seq)
+		require.Zero(t, decisions)
+	})
 }
 
-// stateTransferResponder answers a state transfer request with the same view
-// and sequence from two nodes, which is enough for the collector quorum.
-type stateTransferResponder struct {
+// TestSyncOnStartPastADecisionOfAnEarlierView makes sure that the sync when the controller starts compares the decision
+// it finds with the view the controller starts in, so a decision of an earlier view doesn't count in it.
+func TestSyncOnStartPastADecisionOfAnEarlierView(t *testing.T) {
+	// The node starts in view 6 at sequence 21. The others decided sequence 21, proposed in view 5, and are already
+	// at sequence 23. Without the start view, the sync would take the view and decisions from the decision; if the
+	// others were at 22, it would save a new view record for view 6 with no decisions, which hides that.
+	fixture := newSyncFixture(t, 20, 6, 21, 5)
+	controller := fixture.controller
+	controller.currViewNumber = 0 // not started yet
+	controller.currDecisionsInView = 0
+	controller.Verifier = noopVerifier{}
+	controller.Comm.(*stateRespondingComm).seq = 23
+
+	view, seq, decisions, _ := controller.syncOnStart(6, 21, 0)
+	require.Equal(t, uint64(6), view)
+	require.Equal(t, uint64(22), seq)
+	require.Zero(t, decisions)
+	require.Empty(t, fixture.state.SavedMessages, "the sync must not save a new view record")
+}
+
+// TestSyncPastADecisionOfAnEarlierView makes sure that a node that syncs a decision it didn't have, made before its
+// view or carried into it, restarts its view after that decision with the decisions the view already had, which is
+// what the leader's next proposal expects.
+func TestSyncPastADecisionOfAnEarlierView(t *testing.T) {
+	for _, decisions := range []uint64{0, 2} {
+		t.Run(fmt.Sprintf("%d decisions in the view", decisions), func(t *testing.T) {
+			// The node is in view 6 at sequence 11. The others decided sequence 11, proposed in view 5, and are in
+			// view 6 at sequence 12. The decision doesn't count in view 6, which keeps its decisions.
+			controller, running, builder := newRunningSyncController(t, 11, decisions)
+
+			syncView, syncSeq, syncDecisions, _ := controller.sync()
+			controller.changeView(syncView, syncSeq, syncDecisions, nil)
+
+			require.True(t, running.Stopped(), "the view at sequence 11 must not keep running")
+			require.Len(t, builder.views, 1)
+			restarted := builder.views[0]
+			require.Equal(t, uint64(6), restarted.Number)
+			require.Equal(t, uint64(3), restarted.LeaderID)
+			require.Equal(t, uint64(12), restarted.ProposalSequence)
+			require.Equal(t, decisions, restarted.DecisionsInView)
+			require.Equal(t, ViewSequence{ViewActive: true, ViewNum: 6, ProposalSeq: 12, DecisionsInView: decisions}, controller.ViewSequences.Load())
+
+			// the same sync result again finds the restarted view running
+			controller.changeView(syncView, syncSeq, syncDecisions, nil)
+			require.Len(t, builder.views, 1)
+		})
+	}
+}
+
+// TestChangeViewDoesNotRestartAViewThatIsAhead makes sure that a sync doesn't move a running view back. The view moves
+// to its next sequence, and counts its decision, before the controller delivers the decision, so it can be ahead of the
+// checkpoint. A view past the sequence the sync returns keeps running, whatever the decisions or the leader. A view at
+// that sequence restarts if its own decisions or its leader differ.
+func TestChangeViewDoesNotRestartAViewThatIsAhead(t *testing.T) {
+	// The checkpoint is at sequence 10, and the sync returns decision 11, so the view is to run at 12. The view at 12
+	// or 13 already decided 11, or 11 and 12, but the controller didn't deliver them yet. The leader of view 6 is 3.
+	for _, test := range []struct {
+		description            string
+		viewSeq, viewDecisions uint64
+		leader                 uint64 // of the running view
+		syncDecisions          uint64
+		restarted              bool
+	}{
+		{description: "at the sequence", viewSeq: 12, leader: 3},
+		{description: "at the sequence, other decisions", viewSeq: 12, leader: 3, syncDecisions: 1, restarted: true},
+		{description: "at the sequence, a decision not delivered yet", viewSeq: 12, viewDecisions: 1, leader: 3, syncDecisions: 1},
+		{description: "at the sequence, more decisions than the sync knows", viewSeq: 12, viewDecisions: 2, leader: 3, syncDecisions: 1},
+		{description: "at the sequence, another leader", viewSeq: 12, leader: 4, restarted: true},
+		{description: "past the sequence", viewSeq: 13, leader: 3},
+		{description: "past the sequence, other decisions", viewSeq: 13, leader: 3, syncDecisions: 1},
+		{description: "past the sequence, another leader", viewSeq: 13, leader: 4},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			controller, running, builder := newRunningSyncController(t, test.viewSeq, 0)
+			running.LeaderID = test.leader
+			running.DecisionsInView = test.viewDecisions
+			controller.ViewSequences.Store(ViewSequence{ViewActive: true, ProposalSeq: test.viewSeq, DecisionsInView: test.viewDecisions})
+
+			controller.changeView(6, 12, test.syncDecisions, nil)
+
+			require.Equal(t, test.restarted, running.Stopped())
+			require.Equal(t, test.restarted, len(builder.views) == 1)
+		})
+	}
+}
+
+// TestSyncWithNothingNewKeepsAViewThatIsAhead makes sure that when a sync finds nothing new, restarting the current
+// view as the run loop does doesn't restart a view that counted a decision the controller didn't deliver yet.
+func TestSyncWithNothingNewKeepsAViewThatIsAhead(t *testing.T) {
+	// The checkpoint is at sequence 10. The view decided 11 and is at 12 with 2 decisions, and the controller counted 1.
+	// The synchronizer returns decision 10 from view 5, and the others are in view 6.
+	controller := newSyncFixture(t, 10, 6, 10, 5).controller
+	controller.currDecisionsInView = 1
+	running := &View{Number: 6, LeaderID: 3, DecisionsInView: 2, abortChan: make(chan struct{})}
+	controller.currView = running
+	controller.ViewSequences = &atomic.Value{}
+	controller.ViewSequences.Store(ViewSequence{ViewActive: true, ProposalSeq: 12, DecisionsInView: 2})
+	builder := &recordingProposerBuilder{viewSequences: controller.ViewSequences}
+	controller.ProposerBuilder = builder
+	controller.LeaderMonitor = abortTestLeaderMonitor{}
+
+	view, seq, decisions, _ := controller.sync()
+	require.Zero(t, view)
+	require.Zero(t, seq)
+	require.Zero(t, decisions)
+
+	// what the run loop does when the sync has nothing new
+	controller.changeView(controller.getCurrentViewNumber(), controller.ViewSequences.Load().(ViewSequence).ProposalSeq, controller.getCurrentDecisionsInView(), nil)
+	require.False(t, running.Stopped())
+	require.Empty(t, builder.views)
+}
+
+// TestSyncOnStartPrunesAStaleInFlightProposal makes sure that the sync when the controller starts removes an in-flight
+// proposal that is already decided, also when the decision is of an earlier view and the sync has nothing else to
+// report.
+func TestSyncOnStartPrunesAStaleInFlightProposal(t *testing.T) {
+	// The node restarts in view 6 at sequence 11, and its write ahead log still has the proposal of sequence 10, from
+	// view 5, in flight. The synchronizer returns that decision, and the others are in view 6.
+	fixture := newSyncFixture(t, 10, 5, 10, 5)
+	controller := fixture.controller
+	controller.currViewNumber = 0 // not started yet
+	controller.Verifier = noopVerifier{}
+	controller.InFlight.StoreProposal(types.Proposal{
+		Metadata: MarshalOrPanic(&protos.ViewMetadata{ViewId: 5, LatestSequence: 10}),
+	})
+
+	view, seq, decisions, _ := controller.syncOnStart(6, 11, 0)
+	require.Equal(t, uint64(6), view)
+	require.Equal(t, uint64(11), seq)
+	require.Zero(t, decisions)
+	require.Nil(t, controller.InFlight.InFlightProposal())
+}
+
+// newRunningSyncController returns the controller of newSyncFixture, in view 6 with the given decisions in it, at
+// sequence 10, and the syncs it runs return sequence 11 from view 5. Its running view, led by node 3, is at the given
+// sequence, and the views it starts are built by the returned builder.
+func newRunningSyncController(t *testing.T, viewSeq, decisions uint64) (*Controller, *View, *recordingProposerBuilder) {
+	controller := newSyncFixture(t, 10, 6, 11, 5).controller
+	controller.currDecisionsInView = decisions
+	running := &View{Number: 6, LeaderID: 3, DecisionsInView: decisions, abortChan: make(chan struct{})}
+	controller.currView = running
+	controller.ViewSequences = &atomic.Value{}
+	controller.ViewSequences.Store(ViewSequence{ViewActive: true, ProposalSeq: viewSeq, DecisionsInView: decisions})
+	builder := &recordingProposerBuilder{viewSequences: controller.ViewSequences}
+	controller.ProposerBuilder = builder
+	controller.LeaderMonitor = abortTestLeaderMonitor{}
+	t.Cleanup(builder.abortAll)
+
+	return controller, running, builder
+}
+
+// stateRespondingComm answers the state transfer request of sync() on behalf of
+// every other node with the view and sequence the cluster claims to be at.
+type stateRespondingComm struct {
 	stubComm
 	collector *StateCollector
 	view      uint64
 	seq       uint64
+	carried   *protos.Proposal
 }
 
-func (c *stateTransferResponder) SendConsensus(targetID uint64, m *protos.Message) {
+func (c *stateRespondingComm) SendConsensus(targetID uint64, m *protos.Message) {
 	if m.GetStateTransferRequest() == nil {
 		return
 	}
@@ -168,27 +366,55 @@ func (c *stateTransferResponder) SendConsensus(targetID uint64, m *protos.Messag
 			StateTransferResponse: &protos.StateTransferResponse{
 				ViewNum:  c.view,
 				Sequence: c.seq,
+				Carried:  c.carried,
 			},
 		},
 	})
 }
 
-// TestSyncSavesNewViewWithoutTruncating checks the sync call site: the record
-// of the new view is saved with truncate=false in this change.
-func TestSyncSavesNewViewWithoutTruncating(t *testing.T) {
-	const (
-		controllerSeq  = uint64(10)
-		controllerView = uint64(3)
-	)
+// syncState records what sync() saves and when.
+type syncState struct {
+	*StateRecorder
+	proposer        *View
+	savedAfterAbort bool
+	beforeSave      func()
+}
 
-	log := zap.NewNop().Sugar()
+func (s *syncState) Save(msg *protos.SavedMessage, truncateTo bool) error {
+	if s.proposer != nil && !s.proposer.Stopped() {
+		s.savedAfterAbort = false
+	}
+
+	if s.beforeSave != nil {
+		s.beforeSave()
+	}
+
+	return s.StateRecorder.Save(msg, truncateTo)
+}
+
+// syncFixture is a Controller whose sync() runs all the way to saving a record
+// of the new view, together with the state the test can inspect.
+type syncFixture struct {
+	controller *Controller
+	state      *syncState
+}
+
+// newSyncFixture builds a controller that sits at controllerView and
+// controllerSeq, and whose synchronizer returns a confirmed decision at syncSeq
+// and syncView. The state transfer request is answered with a view one higher
+// than syncView and syncSeq+1 as its sequence, which is what makes sync() save a
+// record of the new view.
+func newSyncFixture(t *testing.T, controllerSeq, controllerView, syncSeq, syncView uint64) *syncFixture {
+	t.Helper()
+
+	log := newQuietLogger()
 
 	checkpoint := &types.Checkpoint{}
 	checkpoint.Set(types.Proposal{
 		Metadata: MarshalOrPanic(&protos.ViewMetadata{
 			LatestSequence:  controllerSeq,
 			ViewId:          controllerView,
-			DecisionsInView: 0,
+			DecisionsInView: 1,
 		}),
 	}, []types.Signature{{ID: 1}, {ID: 2}, {ID: 3}})
 
@@ -196,31 +422,37 @@ func TestSyncSavesNewViewWithoutTruncating(t *testing.T) {
 		SelfID:         1,
 		N:              4,
 		Logger:         log,
-		CollectTimeout: time.Second,
+		CollectTimeout: 5 * time.Second,
 	}
 	collector.Start()
-	defer collector.Stop()
+	t.Cleanup(collector.Stop)
 
-	state := &StateRecorder{}
-	c := &Controller{
+	state := &syncState{
+		StateRecorder:   &StateRecorder{},
+		savedAfterAbort: true,
+	}
+
+	controller := &Controller{
 		ID:        1,
 		N:         4,
-		Logger:    log,
 		NodesList: []uint64{1, 2, 3, 4},
-		Comm: &stateTransferResponder{
+		Logger:    log,
+		Comm: &stateRespondingComm{
 			collector: collector,
-			view:      controllerView + 1,
-			seq:       controllerSeq + 1,
+			view:      syncView + 1,
+			seq:       syncSeq + 1,
 		},
 		Synchronizer: &stubSynchronizer{response: types.SyncResponse{
 			Latest: types.Decision{
 				Proposal: types.Proposal{
 					Metadata: MarshalOrPanic(&protos.ViewMetadata{
-						LatestSequence: controllerSeq,
-						ViewId:         controllerView,
+						LatestSequence: syncSeq,
+						ViewId:         syncView,
 					}),
 				},
+				Signatures: []types.Signature{{ID: 1}, {ID: 2}, {ID: 3}},
 			},
+			Reconfig: types.ReconfigSync{InReplicatedDecisions: false},
 		}},
 		Checkpoint:          checkpoint,
 		Collector:           collector,
@@ -230,15 +462,322 @@ func TestSyncSavesNewViewWithoutTruncating(t *testing.T) {
 		currViewNumber:      controllerView,
 		currDecisionsInView: 1,
 	}
-	c.syncChan = make(chan struct{}, 1)
+	controller.syncChan = make(chan struct{}, 1)
 
-	viewNum, seq, decisions := c.sync()
+	return &syncFixture{controller: controller, state: state}
+}
 
-	require.Equal(t, controllerView+1, viewNum)
-	require.Equal(t, controllerSeq+1, seq)
-	require.Equal(t, uint64(0), decisions)
-	require.Len(t, state.SavedMessages, 1)
-	require.NotNil(t, state.SavedMessages[0].GetNewView())
-	require.Equal(t, []bool{false}, state.TruncateTo,
-		"a new view saved after sync must not truncate the WAL in this change")
+// TestSyncAbortsViewBeforeSavingNewView covers the write side of the record
+// ordering: once the record of the new view is written, the view that was
+// running when the sync started must not append anything after it.
+func TestSyncAbortsViewBeforeSavingNewView(t *testing.T) {
+	const (
+		controllerSeq  = uint64(10)
+		controllerView = uint64(5)
+		syncSeq        = uint64(12)
+		syncView       = uint64(6)
+	)
+
+	fixture := newSyncFixture(t, controllerSeq, controllerView, syncSeq, syncView)
+	proposer := &View{Number: controllerView, abortChan: make(chan struct{})}
+	fixture.controller.currView = proposer
+	fixture.state.proposer = proposer
+
+	fixture.controller.sync()
+
+	require.True(t, proposer.Stopped(), "the view was not aborted before the new view was saved")
+	require.True(t, fixture.state.savedAfterAbort, "the new view was saved before the view stopped")
+	require.Len(t, fixture.state.SavedMessages, 1)
+	require.NotNil(t, fixture.state.SavedMessages[0].GetNewView())
+	require.Equal(t, []bool{false}, fixture.state.TruncateTo)
+}
+
+// TestSyncDoesNotMoveToALeftView makes sure that a sync that collects the state of a view the node left, since it sent
+// its view data for a later one, neither stops the current view nor saves a record of the left view.
+func TestSyncDoesNotMoveToALeftView(t *testing.T) {
+	// the node is in view 5 after sequence 10, and the others are in view 6 at sequence 11
+	fixture := newSyncFixture(t, 10, 5, 10, 5)
+	running := &View{Number: 5, abortChan: make(chan struct{})}
+	fixture.controller.currView = running
+	fixture.controller.LeaveViewsBelow(7) // the node left views 5 and 6, and sent its view data for view 7
+
+	view, seq, _, carried := fixture.controller.sync()
+	require.Equal(t, uint64(5), view, "the sync moved the node to a view it left")
+	require.Equal(t, uint64(11), seq)
+	require.Nil(t, carried)
+	require.False(t, running.Stopped(), "the sync stopped the current view")
+	for _, saved := range fixture.state.SavedMessages {
+		require.Nil(t, saved.GetNewView(), "the sync saved a record of a view the node left")
+	}
+}
+
+// TestSyncHoldsViewTransitionLockUntilTheNewViewIsSaved covers the read side
+// of the record ordering: while sync() is between the abort and the new view
+// record, changeView must not start another view.
+func TestSyncHoldsViewTransitionLockUntilTheNewViewIsSaved(t *testing.T) {
+	const (
+		controllerSeq  = uint64(10)
+		controllerView = uint64(5)
+		syncSeq        = uint64(12)
+		syncView       = uint64(6)
+	)
+
+	fixture := newSyncFixture(t, controllerSeq, controllerView, syncSeq, syncView)
+	proposer := &View{Number: controllerView, abortChan: make(chan struct{})}
+	fixture.controller.currView = proposer
+	fixture.state.proposer = proposer
+
+	saveStarted := make(chan struct{})
+	saveRelease := make(chan struct{})
+	fixture.state.beforeSave = func() {
+		close(saveStarted)
+		<-saveRelease
+	}
+
+	synced := make(chan struct{})
+	go func() {
+		fixture.controller.sync()
+		close(synced)
+	}()
+
+	select {
+	case <-saveStarted:
+	case <-time.After(time.Second):
+		t.Fatal("sync did not reach the new view record")
+	}
+
+	changed := make(chan struct{})
+	go func() {
+		fixture.controller.changeView(0, 0, 0, nil)
+		close(changed)
+	}()
+
+	select {
+	case <-changed:
+		t.Fatal("changeView returned while sync held the view transition lock")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(saveRelease)
+
+	select {
+	case <-changed:
+	case <-time.After(time.Second):
+		t.Fatal("changeView did not continue after sync saved the new view")
+	}
+
+	select {
+	case <-synced:
+	case <-time.After(time.Second):
+		t.Fatal("sync did not finish")
+	}
+}
+
+// TestSyncIntoANewViewCarriesItsProposal makes sure that a node that enters a new view from the state of the other
+// nodes starts it with the proposal they carried into it at that sequence.
+func TestSyncIntoANewViewCarriesItsProposal(t *testing.T) {
+	// The node is in view 5 at sequence 11, and the others are in view 6 at sequence 11, with a carried proposal.
+	carried := newCarriedProposal(11, 1)
+	newController := func(t *testing.T) (*Controller, *recordingProposerBuilder) {
+		controller := newSyncFixture(t, 10, 5, 10, 5).controller
+		controller.Comm.(*stateRespondingComm).carried = proposalToProto(*carried)
+		controller.Verifier = noopVerifier{}
+		controller.currView = &View{Number: 5, abortChan: make(chan struct{})}
+		return controller, withRecordingBuilder(t, controller)
+	}
+
+	t.Run("in the view of the node", func(t *testing.T) {
+		controller, _ := newController(t)
+		controller.Comm.(*stateRespondingComm).view = 5
+		view, _, _, syncCarried := controller.sync()
+		require.Equal(t, uint64(5), view)
+		require.Nil(t, syncCarried, "only a node that enters a view from the state of the others takes its carried proposal")
+	})
+
+	t.Run("past the carried sequence", func(t *testing.T) {
+		// the synchronizer returns a decision at sequence 10, while the node already decided 12
+		controller := newSyncFixture(t, 12, 5, 10, 5).controller
+		controller.Comm.(*stateRespondingComm).carried = proposalToProto(*carried)
+		controller.Verifier = noopVerifier{}
+		controller.currView = &View{Number: 5, abortChan: make(chan struct{})}
+		_, _, _, syncCarried := controller.sync()
+		require.Nil(t, syncCarried, "the carried proposal is for a sequence the node already decided")
+	})
+
+	t.Run("on start past the carried sequence", func(t *testing.T) {
+		controller, _ := newController(t)
+		view, seq, _, syncCarried := controller.syncOnStart(5, 12, 0)
+		require.Equal(t, uint64(6), view)
+		require.Equal(t, uint64(12), seq)
+		require.Nil(t, syncCarried, "the view doesn't start at the carried sequence")
+	})
+
+	t.Run("the run loop", func(t *testing.T) {
+		controller, builder := newController(t)
+		controller.leaderToken = make(chan Proposer, 1)
+		controller.stopChan = make(chan struct{})
+		stop := startRunLoop(t, controller)
+
+		controller.syncChan <- struct{}{}
+		require.Eventually(t, func() bool { return len(builder.carriedProposals()) == 1 }, time.Minute, 10*time.Millisecond)
+		stop()
+		require.Equal(t, []*types.Proposal{carried}, builder.carriedProposals())
+		require.Equal(t, []uint64{6}, builder.started())
+		require.Equal(t, carried, controller.ViewSequences.Load().(ViewSequence).Carried, "the node reports the carried proposal")
+	})
+
+	t.Run("Start", func(t *testing.T) {
+		controller, builder := newController(t)
+		controller.StartedWG = &sync.WaitGroup{}
+		controller.StartedWG.Add(1)
+		controller.Start(5, 11, 0, 0, true)
+		t.Cleanup(func() {
+			controller.close()
+			controller.controllerDone.Wait()
+		})
+
+		require.Equal(t, []*types.Proposal{carried}, builder.carriedProposals(), "the view started on sync must start with the carried proposal")
+		require.Equal(t, []uint64{6}, builder.started())
+		require.Equal(t, ViewSequence{ViewActive: true, ViewNum: 6, ProposalSeq: 11, Carried: carried}, controller.ViewSequences.Load())
+	})
+}
+
+// TestSyncIntoACarriedViewWritesNoNewViewRecord makes sure that a node that syncs into a view with a carried proposal
+// writes no new view record, which doesn't hold the proposal, so that a restart doesn't start the view without it. The
+// pre-prepare that the view saves for the carried proposal is the record of the new view.
+func TestSyncIntoACarriedViewWritesNoNewViewRecord(t *testing.T) {
+	for _, test := range []struct {
+		description string
+		carried     *types.Proposal
+		newView     bool
+	}{
+		{description: "with a carried proposal", carried: newCarriedProposal(11, 1)},
+		{description: "without one", newView: true},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			// The node is in view 5 at sequence 11, and the others are in view 6 at sequence 11.
+			fixture := newSyncFixture(t, 10, 5, 10, 5)
+			if test.carried != nil {
+				fixture.controller.Comm.(*stateRespondingComm).carried = proposalToProto(*test.carried)
+			}
+			fixture.controller.Verifier = noopVerifier{}
+			fixture.controller.currView = &View{Number: 5, abortChan: make(chan struct{})}
+
+			view, seq, _, carried := fixture.controller.sync()
+			require.Equal(t, uint64(6), view)
+			require.Equal(t, uint64(11), seq)
+			require.Equal(t, test.carried, carried)
+
+			var newViews int
+			for _, saved := range fixture.state.SavedMessages {
+				if saved.GetNewView() != nil {
+					newViews++
+				}
+			}
+			if test.newView {
+				require.Equal(t, 1, newViews)
+			} else {
+				require.Zero(t, newViews, "the node wrote a new view record without the carried proposal")
+			}
+		})
+	}
+}
+
+// TestASyncWithAReconfigKeepsTheView makes sure that a sync that brings a reconfiguration doesn't move the controller
+// to the view it collected, from the run loop and on start, where the view starts at the checkpoint.
+func TestASyncWithAReconfigKeepsTheView(t *testing.T) {
+	// The node is in view 5 after sequence 10, and the synchronizer brings a reconfiguration decided at syncSeq in view
+	// 5. The others are in view 6 at the next sequence, which they started with a carried proposal.
+	newController := func(t *testing.T, syncSeq uint64) (*Controller, *syncState, *recordingProposerBuilder) {
+		fixture := newSyncFixture(t, 10, 5, syncSeq, 5)
+		controller := fixture.controller
+		controller.Synchronizer.(*stubSynchronizer).response.Reconfig.InReplicatedDecisions = true
+		controller.Comm.(*stateRespondingComm).carried = proposalToProto(*newCarriedProposal(syncSeq+1, 1))
+		controller.Verifier = noopVerifier{}
+		controller.currView = &View{Number: 5, abortChan: make(chan struct{})}
+		controller.stopChan = make(chan struct{})
+		controller.ViewChanger.stopChan = make(chan struct{})
+		return controller, fixture.state, withRecordingBuilder(t, controller)
+	}
+
+	t.Run("sync", func(t *testing.T) {
+		controller, state, _ := newController(t, 10)
+		view, seq, _, carried := controller.sync()
+		require.Equal(t, uint64(5), view)
+		require.Equal(t, uint64(11), seq)
+		require.Nil(t, carried)
+		for _, saved := range state.SavedMessages {
+			require.Nil(t, saved.GetNewView(), "the sync saved a new view record")
+		}
+	})
+
+	t.Run("the run loop", func(t *testing.T) {
+		controller, _, builder := newController(t, 10)
+		controller.leaderToken = make(chan Proposer, 1)
+		done := make(chan struct{})
+		go func() {
+			controller.run()
+			close(done)
+		}()
+
+		controller.syncChan <- struct{}{}
+		select {
+		case <-done:
+		case <-time.After(time.Minute):
+			t.Fatal("the run loop did not stop after the sync closed the controller")
+		}
+		require.Empty(t, builder.built(), "the controller started a view after the sync closed it")
+		require.Equal(t, uint64(5), controller.ViewNumber())
+	})
+
+	t.Run("on start", func(t *testing.T) {
+		// the sync also brings decisions up to sequence 12, the third of view 5
+		controller, _, _ := newController(t, 12)
+		controller.Synchronizer.(*stubSynchronizer).response.Latest.Proposal.Metadata = MarshalOrPanic(&protos.ViewMetadata{
+			LatestSequence: 12, ViewId: 5, DecisionsInView: 2,
+		})
+		view, seq, decisions, carried := controller.syncOnStart(5, 11, 1)
+		require.Equal(t, uint64(5), view)
+		require.Equal(t, uint64(13), seq, "the view starts at the sequence of the checkpoint")
+		require.Equal(t, uint64(3), decisions, "with the decisions of the checkpoint")
+		require.Nil(t, carried)
+	})
+}
+
+// recordingComm records the messages sent to other nodes.
+type recordingComm struct {
+	stubComm
+	sent []*protos.Message
+}
+
+func (c *recordingComm) SendConsensus(_ uint64, m *protos.Message) { c.sent = append(c.sent, m) }
+
+// TestStateTransferResponseCarriesTheProposal makes sure that a node answers a state request with the view and sequence
+// its view published, and the proposal the view carried into that sequence, if any.
+func TestStateTransferResponseCarriesTheProposal(t *testing.T) {
+	carried := newCarriedProposal(11, 1)
+	for _, test := range []struct {
+		description string
+		carried     *types.Proposal
+	}{
+		{description: "with a carried proposal", carried: carried},
+		{description: "without one"},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			comm := &recordingComm{}
+			controller := &Controller{Comm: comm, ViewSequences: &atomic.Value{}, currViewNumber: 7} // the view changed since
+			controller.ViewSequences.Store(ViewSequence{ViewActive: true, ViewNum: 6, ProposalSeq: 11, Carried: test.carried})
+
+			controller.respondToStateTransferRequest(2)
+			require.Len(t, comm.sent, 1)
+			response := comm.sent[0].GetStateTransferResponse()
+			require.Equal(t, uint64(6), response.GetViewNum())
+			require.Equal(t, uint64(11), response.GetSequence())
+			if test.carried == nil {
+				require.Nil(t, response.GetCarried())
+			} else {
+				require.Equal(t, *test.carried, proposalFromProto(response.GetCarried()))
+			}
+		})
+	}
 }

@@ -94,6 +94,9 @@ type View struct {
 	ProposalSequence uint64
 	DecisionsInView  uint64
 	State            State
+	// InFlight is shared with the view changer; if nil, the pre-prepare of the lowest open sequence always truncates
+	// the WAL.
+	InFlight *InFlightData
 	// Phase is the phase of the lowest undelivered sequence. Before Start it is the hand-off of a restore
 	// from the WAL (PROPOSED/PREPARED, with the four in-flight fields below) that Start turns into a slot.
 	Phase      Phase
@@ -114,6 +117,11 @@ type View struct {
 	// AdaptiveDepth makes the leader of a view with a depth above one keep track of how far its followers
 	// lag behind it (FollowerLag), for the controller to lower the number of proposals in flight.
 	AdaptiveDepth bool
+	// Carried is the proposal that a new view carries from this or an earlier view, for the view's first sequence. The
+	// view uses it once, in place of a pre-prepare from the leader, and only if it starts at that sequence without a
+	// proposal in flight. Set it before Start. With a depth above one the view change can carry proposals for the
+	// sequences right after it too (carriedTail).
+	Carried *types.Proposal
 	// Backlog holds the messages of the sequences above the accepted ones, and those that arrived before this
 	// view started; the view reads a sequence from it when its accepted window reaches it. nil with a depth
 	// of one.
@@ -121,7 +129,14 @@ type View struct {
 	// Runtime
 	backlogNext           uint64 // the lowest sequence not read from the backlog yet
 	lastVotedProposalByID map[uint64]*protos.Commit
-	incMsgs               chan *incMsg
+	carriedAtStart        *types.Proposal // the carried proposal the view started with, if any
+	// carriedTail are the proposals that the view change carried for the sequences right after Carried's, in order
+	// (InFlightData.carriedAfter). It is empty with a pipeline depth of one. Start moves them into their slots.
+	carriedTail []types.Proposal
+	// carriedEnd is one past the last of the sequences that the view started with a proposal carried from an earlier
+	// view at, which don't count as decisions in the view (expectedDecisions); the view's first sequence if none.
+	carriedEnd uint64
+	incMsgs    chan *incMsg
 	// Restore hand-off (state.go, viewchanger.go): the proposal in flight when the view is created
 	// in phase PROPOSED or PREPARED. Start moves them into the slot of ProposalSequence.
 	myProposalSig     *types.Signature
@@ -211,6 +226,8 @@ type seqState struct {
 
 	barrier      bool // the proposal of the slot is a barrier (View.Barrier); valid once barrierKnown
 	barrierKnown bool
+
+	carried bool // the pre-prepare is the view's own, of a proposal that a view change carried into the view
 }
 
 // digest returns the digest of the proposal of the slot, computed once.
@@ -258,9 +275,15 @@ func (v *View) acceptDepth() uint64 {
 // expectedDecisions returns the DecisionsInView a proposal with the given sequence must carry.
 // The leader uses it for the sequence it proposes next and a follower for the sequence it verifies,
 // and the two agree because ProposalSequence and DecisionsInView always advance together.
+// A proposal carried into the view from an earlier one doesn't count as a decision in the view (countsInView), so the
+// sequences the view starts with such proposals at (up to carriedEnd) are left out.
 // Call with seq >= ProposalSequence.
 func (v *View) expectedDecisions(seq uint64) uint64 {
-	return v.DecisionsInView + (seq - v.ProposalSequence)
+	decisions := v.DecisionsInView + (seq - v.ProposalSequence)
+	if v.carriedEnd > v.ProposalSequence {
+		decisions -= min(seq, v.carriedEnd) - v.ProposalSequence
+	}
+	return decisions
 }
 
 // Start starts the view
@@ -286,12 +309,17 @@ func (v *View) setup() {
 	v.verifiedSigs = make(chan verifiedSig, int(v.N)*(2*int(v.depth())+2))
 	v.head = v.ProposalSequence
 	v.lastProposal = nil
+	v.carriedEnd = v.ProposalSequence
+
+	carried := v.Carried
+	v.Carried = nil
 
 	switch {
 	case len(v.restored) > 0:
 		// The proposals in flight restored from the WAL, lowest first and contiguous from ProposalSequence.
 		// A restored leader keeps their pre-prepares, to broadcast them again to the followers that missed
-		// them (resendPrePrepares, depth above one only).
+		// them (resendPrePrepares, depth above one only), except for the ones carried into the view, which
+		// no leader sends.
 		for _, r := range v.restored {
 			slot := v.slot(r.seq)
 			slot.proposal = r.proposal
@@ -302,7 +330,11 @@ func (v *View) setup() {
 			if r.commit != nil {
 				slot.phase = slotPrepared
 			}
-			if v.SelfID == v.LeaderID {
+			if r.seq == v.carriedEnd && v.carriedFromEarlierView(r.proposal) {
+				slot.carried = true
+				v.carriedEnd = r.seq + 1
+			}
+			if v.SelfID == v.LeaderID && !slot.carried {
 				slot.prePrepare = r.prePrepare()
 			}
 			if v.isBarrier(slot) {
@@ -325,11 +357,49 @@ func (v *View) setup() {
 		if v.Phase == PREPARED {
 			slot.phase = slotPrepared
 		}
+		if v.carriedFromEarlierView(v.inFlightProposal) {
+			slot.carried = true
+			v.carriedEnd = v.ProposalSequence + 1
+		}
 		v.head = v.ProposalSequence + 1
 		v.lastProposal = v.inFlightProposal
 		v.restoredCount = 1
+	case carriedFor(carried, v.ProposalSequence):
+		// A carried proposal takes the place of the leader's pre-prepare at its sequence. Every node starts with
+		// it, so the leader doesn't send it: the pre-prepare is the view's own. With a depth above one the
+		// proposals carried for the sequences after it follow, as far as the window reaches.
+		proposals := append([]types.Proposal{*carried}, v.carriedTail...)
+		seq := v.ProposalSequence
+		for i := range proposals {
+			if !carriedFor(&proposals[i], seq) || seq >= v.ProposalSequence+v.depth() {
+				break
+			}
+			slot := v.slot(seq)
+			slot.prePrepare = &protos.Message{
+				Content: &protos.Message_PrePrepare{
+					PrePrepare: &protos.PrePrepare{View: v.Number, Seq: seq, Proposal: proposalToProto(proposals[i])},
+				},
+			}
+			slot.carried = true
+			if seq == v.carriedEnd && v.carriedFromEarlierView(&proposals[i]) {
+				v.carriedEnd = seq + 1
+			}
+			if v.isBarrier(slot) {
+				v.barrierRestored = true
+			}
+			v.lastProposal = &proposals[i]
+			seq++
+		}
+		v.head = seq
+		v.restoredCount = seq - v.ProposalSequence
+		carried = nil
 	default:
 		v.restoredCount = 0
+	}
+	v.carriedTail = nil
+	if carried != nil {
+		// A restore or a sync may have moved the view past the carried proposal's sequence, or into a proposal.
+		v.Logger.Infof("Ignoring the proposal carried into view %d, which is not for sequence %d", v.Number, v.ProposalSequence)
 	}
 
 	if v.resendTick == nil && v.depth() > 1 && v.SelfID == v.LeaderID && v.PrePrepareResendInterval > 0 {
@@ -348,6 +418,13 @@ func (v *View) setup() {
 			}
 		}
 	}
+}
+
+// carriedFromEarlierView returns whether the proposal was proposed in an earlier view than this one, so that
+// deciding it doesn't count as a decision in this view (countsInView).
+func (v *View) carriedFromEarlierView(proposal *types.Proposal) bool {
+	md := &protos.ViewMetadata{}
+	return proposal != nil && proto.Unmarshal(proposal.Metadata, md) == nil && !countsInView(md, v.Number)
 }
 
 // slot returns the state of the given sequence, creating it when it is the first message for that sequence:
@@ -469,16 +546,11 @@ func (v *View) processMsg(sender uint64, m *protos.Message) {
 // loop only wakes up on events.
 func (v *View) run() {
 	defer v.viewEnded.Done()
-	defer func() {
-		v.ViewSequences.Store(ViewSequence{
-			ProposalSeq: v.ProposalSequence,
-			ViewActive:  false,
-		})
-	}()
+	defer v.publishSequence(false)
 	if v.resendTicker != nil {
 		defer v.resendTicker.Stop()
 	}
-	v.doPhase() // a restored proposal broadcasts its prepare or commit again right away
+	v.doPhase() // a restored or carried proposal broadcasts its prepare or commit right away
 	for {
 		select {
 		case <-v.abortChan:
@@ -693,7 +765,7 @@ func (v *View) resendPrePrepares() {
 		slot := v.slots[seq]
 		// A pre-prepare that was not processed yet (slotEmpty) was not broadcast either: it is not persisted, or
 		// it is a barrier, or above one, that waits for the sequences below it.
-		if slot == nil || slot.prePrepare == nil || slot.phase != slotProposed {
+		if slot == nil || slot.prePrepare == nil || slot.phase != slotProposed || slot.carried {
 			continue
 		}
 		v.Comm.BroadcastConsensus(slot.prePrepare)
@@ -778,18 +850,19 @@ func (v *View) observeBatchProcessingLatency(seq uint64) {
 func (v *View) processProposal(slot *seqState) bool {
 	receivedProposal := slot.prePrepare
 	prePrepare := receivedProposal.GetPrePrepare()
-	prop := prePrepare.GetProposal()
 	prevCommits := prePrepare.GetPrevCommitSignatures()
-	proposal := types.Proposal{
-		VerificationSequence: int64(prop.GetVerificationSequence()),
-		Metadata:             prop.GetMetadata(),
-		Payload:              prop.GetPayload(),
-		Header:               prop.GetHeader(),
-	}
+	proposal := proposalFromProto(prePrepare.GetProposal())
 
-	requests, err := v.verifyProposal(slot.seq, proposal, prevCommits)
-	if err != nil {
+	var requests []types.RequestInfo
+	var err error
+	if slot.carried {
+		if requests, err = v.verifyCarriedProposal(slot.seq, proposal); err != nil {
+			v.Logger.Warnf("%d failed to verify the carried proposal: %v", v.SelfID, err)
+		}
+	} else if requests, err = v.verifyProposal(slot.seq, proposal, prevCommits); err != nil {
 		v.Logger.Warnf("%d received bad proposal from %d: %v", v.SelfID, v.LeaderID, err)
+	}
+	if err != nil {
 		v.FailureDetector.Complain(v.Number, false)
 		v.Sync.Sync()
 		v.stop()
@@ -806,9 +879,13 @@ func (v *View) processProposal(slot *seqState) bool {
 	// We are about to send a prepare for a pre-prepare, so we record the pre-prepare. The record of the
 	// lowest open sequence starts the set of records a restart needs, hence everything written before it
 	// may be truncated; the record of a higher sequence of the window must keep the lower ones next to it.
-	// With a depth of one the processed sequence is always the lowest, so the record always truncates, as
-	// it did. Restore drops the records of the sequences delivered since (the checkpoint filter), which is
-	// what makes this truncation point exact.
+	// With a depth of one the processed sequence is always the lowest. Restore drops the records of the
+	// sequences delivered since (the checkpoint filter), which is what makes this truncation point exact.
+	// The record doesn't truncate if the proposal is the one already in flight and prepared: then the commit
+	// record that proves it prepared stays, so that it stays prepared after a restart. The write ahead log then
+	// keeps one more copy of the proposal each time this happens, until the pre-prepare of a later proposal
+	// truncates it. With a depth above one the same holds for a prepared proposal of a higher sequence, which a
+	// view change carried together with this one.
 	savedMsg := &protos.SavedMessage{
 		Content: &protos.SavedMessage_ProposedRecord{
 			ProposedRecord: &protos.ProposedRecord{
@@ -817,7 +894,11 @@ func (v *View) processProposal(slot *seqState) bool {
 			},
 		},
 	}
-	if err = v.State.Save(savedMsg, seq == v.ProposalSequence); err != nil {
+	truncate := seq == v.ProposalSequence && !v.InFlight.IsPreparedProposal(proposal)
+	if truncate && v.depth() > 1 && v.InFlight.preparedAbove(seq) {
+		truncate = false
+	}
+	if err = v.State.Save(savedMsg, truncate); err != nil {
 		v.Logger.Panicf("Failed to save message to state, error: %v", err)
 	}
 	slot.lastBroadcastSent = prepareMessage
@@ -826,7 +907,8 @@ func (v *View) processProposal(slot *seqState) bool {
 	slot.proposal = &proposal
 	slot.requests = requests
 
-	if v.SelfID == v.LeaderID {
+	// Every node starts with a carried proposal, so the leader doesn't send it.
+	if v.SelfID == v.LeaderID && !slot.carried {
 		v.Comm.BroadcastConsensus(receivedProposal)
 	}
 
@@ -1029,6 +1111,38 @@ func (v *View) verifyProposal(seq uint64, proposal types.Proposal, prevCommits [
 	prevCommitDigest := CommitSignaturesDigest(prevCommits)
 	if !bytes.Equal(prevCommitDigest, md.GetPrevCommitSignatureDigest()) && v.DecisionsPerLeader > 0 {
 		return nil, errors.New("prev commit signatures received from leader mismatches the metadata digest")
+	}
+
+	return requests, nil
+}
+
+// verifyCarriedProposal verifies a carried proposal, whose sequence is already checked, and returns its requests. The
+// proposal keeps the metadata of the view it was proposed in, which can't be a later one, and has no previous commit
+// signatures, so the checks of verifyProposal that depend on them don't apply.
+func (v *View) verifyCarriedProposal(seq uint64, proposal types.Proposal) ([]types.RequestInfo, error) {
+	md := &protos.ViewMetadata{}
+	if err := proto.Unmarshal(proposal.Metadata, md); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal the metadata of the carried proposal: %w", err)
+	}
+
+	// A node that already decided the carried proposal verified it then, and the application may not accept it again, for
+	// example because it already appended it. The node votes for it, but doesn't deliver it again (Controller.decide).
+	var requests []types.RequestInfo
+	if decided, _ := v.RetrieveCheckpoint(); isLastDecision(decided, proposal) {
+		requests = v.Verifier.RequestsFromProposal(proposal)
+	} else {
+		var err error
+		if requests, err = v.applicationVerify(seq, proposal); err != nil {
+			return nil, err
+		}
+	}
+
+	if md.GetViewId() > v.Number {
+		return nil, fmt.Errorf("proposed in view %d, which is after view %d", md.GetViewId(), v.Number)
+	}
+
+	if expectedSeq := v.Verifier.VerificationSequence(); uint64(proposal.VerificationSequence) != expectedSeq {
+		return nil, fmt.Errorf("verification sequence %d, expected %d", proposal.VerificationSequence, expectedSeq)
 	}
 
 	return requests, nil
@@ -1309,7 +1423,13 @@ func (v *View) tryDeliver() {
 		}
 		v.Logger.Infof("Deciding on seq %d", slot.seq)
 		// first make preparations for the next sequence so that the view will be ready to continue right after delivery
-		v.advanceLow()
+		// The metadata was validated when the proposal was verified, before it was saved, so it parses here also in
+		// a view restored from the write ahead log.
+		md := &protos.ViewMetadata{}
+		if err := proto.Unmarshal(slot.proposal.Metadata, md); err != nil {
+			v.Logger.Panicf("Failed to unmarshal the metadata of the decided proposal, error: %v", err)
+		}
+		v.advanceLow(countsInView(md, v.Number))
 		v.updateFollowerLag()
 		signatures := make([]types.Signature, 0, len(slot.signatures)+1)
 		signatures = append(signatures, slot.signatures...)
@@ -1322,14 +1442,27 @@ func (v *View) tryDeliver() {
 	}
 }
 
+// publishSequence publishes the view's sequence, and the carried proposal the view started with while the view is at
+// its sequence, also once the view stops, since the controller restarts the view there with it.
+func (v *View) publishSequence(active bool) {
+	viewSequence := ViewSequence{ViewActive: active, ViewNum: v.Number, ProposalSeq: v.ProposalSequence, DecisionsInView: v.DecisionsInView}
+	if v.carriedAtStart != nil && carriedFor(v.carriedAtStart, v.ProposalSequence) {
+		viewSequence.Carried = v.carriedAtStart
+	}
+	v.ViewSequences.Store(viewSequence)
+}
+
 // advanceLow moves the low watermark past the sequence that is being delivered: the only place where
-// ProposalSequence and DecisionsInView advance, always together.
-func (v *View) advanceLow() {
+// ProposalSequence and DecisionsInView advance. The decision counts in the view unless its proposal was carried
+// into the view from an earlier one (countsInView).
+func (v *View) advanceLow(countDecision bool) {
 	v.seqLock.Lock()
 	prevSeq := v.ProposalSequence
 
 	v.ProposalSequence++
-	v.DecisionsInView++
+	if countDecision {
+		v.DecisionsInView++
+	}
 	// A follower, or a leader that restored a proposal, proposes nothing: its head follows the low watermark.
 	v.head = max(v.head, v.ProposalSequence)
 
@@ -1342,7 +1475,7 @@ func (v *View) advanceLow() {
 	// follower that compares its own sequence against it - ends up comparing a decided
 	// sequence against a proposal sequence, which hides a follower that is behind by
 	// exactly the sequence in flight.
-	v.ViewSequences.Store(ViewSequence{ProposalSeq: nextSeq, ViewActive: true})
+	v.publishSequence(true)
 
 	v.MetricsView.ProposalSequence.Set(float64(nextSeq))
 	v.MetricsView.DecisionsInView.Set(float64(v.DecisionsInView))
@@ -1518,8 +1651,30 @@ func (v *View) stop() {
 
 // Abort forces the view to end
 func (v *View) Abort() {
+	v.AbortWithCancel(nil)
+}
+
+// AbortWithCancel forces the view to end like Abort, but stops waiting for the
+// view to finish when cancel is closed. The view is still aborted; the caller
+// only stops waiting for it. A nil cancel waits like Abort.
+func (v *View) AbortWithCancel(cancel <-chan struct{}) {
 	v.stop()
-	v.viewEnded.Wait()
+
+	if cancel == nil {
+		v.viewEnded.Wait()
+		return
+	}
+
+	ended := make(chan struct{})
+	go func() {
+		v.viewEnded.Wait()
+		close(ended)
+	}()
+
+	select {
+	case <-ended:
+	case <-cancel:
+	}
 }
 
 func (v *View) Stopped() bool {

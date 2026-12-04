@@ -31,7 +31,7 @@ func TestControllerParksTokensBehindBarrier(t *testing.T) {
 	batcher := &fakeBatcher{batches: [][][]byte{{[]byte("n1")}, {[]byte("B")}, {[]byte("n2")}, {[]byte("n3")}}}
 	c.Batcher = batcher
 	c.currViewNumber = 0
-	c.startView(1)
+	c.startView(1, nil)
 	view := builder.built[0]
 	require.Len(t, c.leaderToken, depth)
 
@@ -72,7 +72,7 @@ func TestControllerBarrierOfPreviousViewReleasesNothing(t *testing.T) {
 	c.Barrier = &payloadBarrier{payload: 'B'}
 	c.Batcher = &fakeBatcher{batches: [][][]byte{{[]byte("B")}}}
 	c.currViewNumber = 0
-	c.startView(1)
+	c.startView(1, nil)
 	previous := builder.built[0]
 
 	c.propose(<-c.leaderToken) // the barrier
@@ -81,8 +81,8 @@ func TestControllerBarrierOfPreviousViewReleasesNothing(t *testing.T) {
 
 	// The view is replaced while its barrier is in flight: the new view issues its own tokens and the parked
 	// ones are forgotten, so the barrier decided by the new view returns its own token only.
-	require.True(t, c.abortView(0))
-	c.startView(1)
+	require.True(t, c.abortView(0, nil))
+	c.startView(1, nil)
 	current := builder.built[1]
 	require.Len(t, c.leaderToken, depth)
 	<-c.leaderToken
@@ -102,7 +102,7 @@ func TestControllerParksStartTokensBehindRestoredBarrier(t *testing.T) {
 	c, _ := newWindowController(1, depth, builder)
 	c.Barrier = &payloadBarrier{payload: 'B'}
 	c.currViewNumber = 0
-	c.startView(1)
+	c.startView(1, nil)
 	require.Empty(t, c.leaderToken, "the tokens of the view wait for the barrier it restored")
 
 	c.decide(barrierDecision(t, c.currView))
@@ -117,7 +117,7 @@ func TestControllerBarrierIgnoredWithDepthOneOrWithoutDetector(t *testing.T) {
 		c.Barrier = barrier
 		c.Batcher = &fakeBatcher{batches: [][][]byte{{[]byte("B")}, {[]byte("n1")}}}
 		c.currViewNumber = 0
-		c.startView(1)
+		c.startView(1, nil)
 		view := builder.built[0]
 
 		c.propose(<-c.leaderToken)
@@ -133,7 +133,7 @@ func TestControllerBarrierIgnoredWithDepthOneOrWithoutDetector(t *testing.T) {
 		c, _ := newWindowController(1, 3, builder)
 		c.Batcher = &fakeBatcher{batches: [][][]byte{{[]byte("B")}, {[]byte("n1")}}}
 		c.currViewNumber = 0
-		c.startView(1)
+		c.startView(1, nil)
 		view := builder.built[0]
 
 		c.propose(<-c.leaderToken)

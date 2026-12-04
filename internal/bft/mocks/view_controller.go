@@ -5,6 +5,7 @@
 package mocks
 
 import (
+	"github.com/hyperledger/SmartBFT/pkg/types"
 	mock "github.com/stretchr/testify/mock"
 )
 
@@ -45,8 +46,8 @@ func (_m *ViewController) EXPECT() *ViewController_Expecter {
 }
 
 // AbortView provides a mock function for the type ViewController
-func (_mock *ViewController) AbortView(view uint64) {
-	_mock.Called(view)
+func (_mock *ViewController) AbortView(view uint64, cancel <-chan struct{}) {
+	_mock.Called(view, cancel)
 	return
 }
 
@@ -57,11 +58,120 @@ type ViewController_AbortView_Call struct {
 
 // AbortView is a helper method to define mock.On call
 //   - view uint64
-func (_e *ViewController_Expecter) AbortView(view any) *ViewController_AbortView_Call {
-	return &ViewController_AbortView_Call{Call: _e.mock.On("AbortView", view)}
+//   - cancel <-chan struct{}
+func (_e *ViewController_Expecter) AbortView(view any, cancel any) *ViewController_AbortView_Call {
+	return &ViewController_AbortView_Call{Call: _e.mock.On("AbortView", view, cancel)}
 }
 
-func (_c *ViewController_AbortView_Call) Run(run func(view uint64)) *ViewController_AbortView_Call {
+func (_c *ViewController_AbortView_Call) Run(run func(view uint64, cancel <-chan struct{})) *ViewController_AbortView_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 uint64
+		if args[0] != nil {
+			arg0 = args[0].(uint64)
+		}
+		var arg1 <-chan struct{}
+		if args[1] != nil {
+			arg1 = args[1].(<-chan struct{})
+		}
+		run(
+			arg0,
+			arg1,
+		)
+	})
+	return _c
+}
+
+func (_c *ViewController_AbortView_Call) Return() *ViewController_AbortView_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *ViewController_AbortView_Call) RunAndReturn(run func(view uint64, cancel <-chan struct{})) *ViewController_AbortView_Call {
+	_c.Run(run)
+	return _c
+}
+
+// AbortViewAndHold provides a mock function for the type ViewController
+func (_mock *ViewController) AbortViewAndHold(view uint64, carried *types.Proposal, cancel <-chan struct{}) bool {
+	ret := _mock.Called(view, carried, cancel)
+
+	if len(ret) == 0 {
+		panic("no return value specified for AbortViewAndHold")
+	}
+
+	var r0 bool
+	if returnFunc, ok := ret.Get(0).(func(uint64, *types.Proposal, <-chan struct{}) bool); ok {
+		r0 = returnFunc(view, carried, cancel)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	return r0
+}
+
+// ViewController_AbortViewAndHold_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'AbortViewAndHold'
+type ViewController_AbortViewAndHold_Call struct {
+	*mock.Call
+}
+
+// AbortViewAndHold is a helper method to define mock.On call
+//   - view uint64
+//   - carried *types.Proposal
+//   - cancel <-chan struct{}
+func (_e *ViewController_Expecter) AbortViewAndHold(view any, carried any, cancel any) *ViewController_AbortViewAndHold_Call {
+	return &ViewController_AbortViewAndHold_Call{Call: _e.mock.On("AbortViewAndHold", view, carried, cancel)}
+}
+
+func (_c *ViewController_AbortViewAndHold_Call) Run(run func(view uint64, carried *types.Proposal, cancel <-chan struct{})) *ViewController_AbortViewAndHold_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 uint64
+		if args[0] != nil {
+			arg0 = args[0].(uint64)
+		}
+		var arg1 *types.Proposal
+		if args[1] != nil {
+			arg1 = args[1].(*types.Proposal)
+		}
+		var arg2 <-chan struct{}
+		if args[2] != nil {
+			arg2 = args[2].(<-chan struct{})
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *ViewController_AbortViewAndHold_Call) Return(b bool) *ViewController_AbortViewAndHold_Call {
+	_c.Call.Return(b)
+	return _c
+}
+
+func (_c *ViewController_AbortViewAndHold_Call) RunAndReturn(run func(view uint64, carried *types.Proposal, cancel <-chan struct{}) bool) *ViewController_AbortViewAndHold_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// LeaveView provides a mock function for the type ViewController
+func (_mock *ViewController) LeaveView(view uint64) {
+	_mock.Called(view)
+	return
+}
+
+// ViewController_LeaveView_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'LeaveView'
+type ViewController_LeaveView_Call struct {
+	*mock.Call
+}
+
+// LeaveView is a helper method to define mock.On call
+//   - view uint64
+func (_e *ViewController_Expecter) LeaveView(view any) *ViewController_LeaveView_Call {
+	return &ViewController_LeaveView_Call{Call: _e.mock.On("LeaveView", view)}
+}
+
+func (_c *ViewController_LeaveView_Call) Run(run func(view uint64)) *ViewController_LeaveView_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 uint64
 		if args[0] != nil {
@@ -74,19 +184,52 @@ func (_c *ViewController_AbortView_Call) Run(run func(view uint64)) *ViewControl
 	return _c
 }
 
-func (_c *ViewController_AbortView_Call) Return() *ViewController_AbortView_Call {
+func (_c *ViewController_LeaveView_Call) Return() *ViewController_LeaveView_Call {
 	_c.Call.Return()
 	return _c
 }
 
-func (_c *ViewController_AbortView_Call) RunAndReturn(run func(view uint64)) *ViewController_AbortView_Call {
+func (_c *ViewController_LeaveView_Call) RunAndReturn(run func(view uint64)) *ViewController_LeaveView_Call {
+	_c.Run(run)
+	return _c
+}
+
+// ReleaseViewWrite provides a mock function for the type ViewController
+func (_mock *ViewController) ReleaseViewWrite() {
+	_mock.Called()
+	return
+}
+
+// ViewController_ReleaseViewWrite_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ReleaseViewWrite'
+type ViewController_ReleaseViewWrite_Call struct {
+	*mock.Call
+}
+
+// ReleaseViewWrite is a helper method to define mock.On call
+func (_e *ViewController_Expecter) ReleaseViewWrite() *ViewController_ReleaseViewWrite_Call {
+	return &ViewController_ReleaseViewWrite_Call{Call: _e.mock.On("ReleaseViewWrite")}
+}
+
+func (_c *ViewController_ReleaseViewWrite_Call) Run(run func()) *ViewController_ReleaseViewWrite_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *ViewController_ReleaseViewWrite_Call) Return() *ViewController_ReleaseViewWrite_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *ViewController_ReleaseViewWrite_Call) RunAndReturn(run func()) *ViewController_ReleaseViewWrite_Call {
 	_c.Run(run)
 	return _c
 }
 
 // ViewChanged provides a mock function for the type ViewController
-func (_mock *ViewController) ViewChanged(newViewNumber uint64, newProposalSequence uint64) {
-	_mock.Called(newViewNumber, newProposalSequence)
+func (_mock *ViewController) ViewChanged(newViewNumber uint64, newProposalSequence uint64, carried *types.Proposal) {
+	_mock.Called(newViewNumber, newProposalSequence, carried)
 	return
 }
 
@@ -98,11 +241,12 @@ type ViewController_ViewChanged_Call struct {
 // ViewChanged is a helper method to define mock.On call
 //   - newViewNumber uint64
 //   - newProposalSequence uint64
-func (_e *ViewController_Expecter) ViewChanged(newViewNumber any, newProposalSequence any) *ViewController_ViewChanged_Call {
-	return &ViewController_ViewChanged_Call{Call: _e.mock.On("ViewChanged", newViewNumber, newProposalSequence)}
+//   - carried *types.Proposal
+func (_e *ViewController_Expecter) ViewChanged(newViewNumber any, newProposalSequence any, carried any) *ViewController_ViewChanged_Call {
+	return &ViewController_ViewChanged_Call{Call: _e.mock.On("ViewChanged", newViewNumber, newProposalSequence, carried)}
 }
 
-func (_c *ViewController_ViewChanged_Call) Run(run func(newViewNumber uint64, newProposalSequence uint64)) *ViewController_ViewChanged_Call {
+func (_c *ViewController_ViewChanged_Call) Run(run func(newViewNumber uint64, newProposalSequence uint64, carried *types.Proposal)) *ViewController_ViewChanged_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		var arg0 uint64
 		if args[0] != nil {
@@ -112,9 +256,14 @@ func (_c *ViewController_ViewChanged_Call) Run(run func(newViewNumber uint64, ne
 		if args[1] != nil {
 			arg1 = args[1].(uint64)
 		}
+		var arg2 *types.Proposal
+		if args[2] != nil {
+			arg2 = args[2].(*types.Proposal)
+		}
 		run(
 			arg0,
 			arg1,
+			arg2,
 		)
 	})
 	return _c
@@ -125,7 +274,7 @@ func (_c *ViewController_ViewChanged_Call) Return() *ViewController_ViewChanged_
 	return _c
 }
 
-func (_c *ViewController_ViewChanged_Call) RunAndReturn(run func(newViewNumber uint64, newProposalSequence uint64)) *ViewController_ViewChanged_Call {
+func (_c *ViewController_ViewChanged_Call) RunAndReturn(run func(newViewNumber uint64, newProposalSequence uint64, carried *types.Proposal)) *ViewController_ViewChanged_Call {
 	_c.Run(run)
 	return _c
 }

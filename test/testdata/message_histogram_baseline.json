@@ -1,5 +1,5 @@
 {
-  "runs": 5,
+  "runs": 7,
   "scenarios": {
     "basic": {
       "commit": {
@@ -85,8 +85,8 @@
         "max": 12
       },
       "prepare": {
-        "min": 39,
-        "max": 39
+        "min": 48,
+        "max": 48
       },
       "prepare_assist": {
         "min": 0,
@@ -98,11 +98,11 @@
       },
       "state_transfer_response": {
         "min": 14,
-        "max": 14
+        "max": 15
       },
       "view_change": {
         "min": 54,
-        "max": 57
+        "max": 54
       },
       "view_data": {
         "min": 4,

@@ -25,6 +25,9 @@ import (
 // It holds the messages of one view number, for the sequences [low, low+size). A pre-prepare of the leader for
 // a sequence above that range moves the range up; a vote outside it is dropped. What it holds is not verified:
 // the view verifies a message when it reads it, exactly as when it arrives.
+//
+// Beside them it holds the votes of the view right after the node's (AddAhead), which become messages of that
+// view once the node is in it.
 type MessageBacklog struct {
 	size uint64
 
@@ -32,6 +35,9 @@ type MessageBacklog struct {
 	view uint64
 	low  uint64
 	seqs map[uint64]*backlogSeq
+	// The votes of the view after the node's, kept until the node installs that view.
+	aheadView uint64
+	ahead     map[uint64]*backlogSeq
 }
 
 type backlogSeq struct {
@@ -46,7 +52,7 @@ func NewMessageBacklog(depth uint64) *MessageBacklog {
 	if depth <= 1 {
 		return nil
 	}
-	return &MessageBacklog{size: catchUpDepth(depth), seqs: make(map[uint64]*backlogSeq)}
+	return &MessageBacklog{size: catchUpDepth(depth), seqs: make(map[uint64]*backlogSeq), ahead: make(map[uint64]*backlogSeq)}
 }
 
 // Add keeps a pre-prepare, prepare or commit of the given view; leader is the leader of that view.
@@ -59,10 +65,7 @@ func (b *MessageBacklog) Add(view, leader, sender uint64, m *protos.Message) {
 	b.lock.Lock()
 	defer b.lock.Unlock()
 
-	if b.view != view {
-		b.view, b.low = view, 0
-		clear(b.seqs)
-	}
+	b.enter(view)
 	if seq < b.low {
 		return
 	}
@@ -79,7 +82,7 @@ func (b *MessageBacklog) Add(view, leader, sender uint64, m *protos.Message) {
 
 	held := b.seqs[seq]
 	if held == nil {
-		held = &backlogSeq{prepares: make(map[uint64]*protos.Message), commits: make(map[uint64]*protos.Message)}
+		held = newBacklogSeq()
 		b.seqs[seq] = held
 	}
 	switch {
@@ -92,6 +95,75 @@ func (b *MessageBacklog) Add(view, leader, sender uint64, m *protos.Message) {
 	case m.GetCommit() != nil:
 		held.commits[sender] = m
 	}
+}
+
+// AddAhead keeps a prepare or commit of the view right after the given one, which is the view of this node,
+// for the size sequences from low, the last sequence the node delivered. The nodes that install a new view
+// first vote in it at once, for the proposals the view change carries into it, and their votes reach a node
+// that is still installing the view: it has no view to take them and nobody sends them again, so it starts
+// the view short of a quorum for sequences that the others decide and leave. Only votes are kept: a carried
+// proposal has no pre-prepare, and the pre-prepares of the new leader are sent again (resendPrePrepares). The
+// votes of a view further ahead are not kept. They become messages of their view when the node is in it.
+func (b *MessageBacklog) AddAhead(view, low, sender uint64, m *protos.Message) {
+	if b == nil || m.GetPrePrepare() != nil || viewNumber(m) != view+1 {
+		return
+	}
+	seq := proposalSequence(m)
+	if seq < low || seq-low >= b.size {
+		return
+	}
+
+	b.lock.Lock()
+	defer b.lock.Unlock()
+
+	if b.aheadView != view+1 {
+		b.aheadView = view + 1
+		clear(b.ahead)
+	}
+	held := b.ahead[seq]
+	if held == nil {
+		held = newBacklogSeq()
+		b.ahead[seq] = held
+	}
+	if m.GetPrepare() != nil {
+		held.prepares[sender] = m
+	} else {
+		held.commits[sender] = m
+	}
+}
+
+func newBacklogSeq() *backlogSeq {
+	return &backlogSeq{prepares: make(map[uint64]*protos.Message), commits: make(map[uint64]*protos.Message)}
+}
+
+// enter makes the given view the one whose messages are held: what was held for another view is forgotten,
+// and the votes that were kept ahead for this one are held as its messages.
+func (b *MessageBacklog) enter(view uint64) {
+	if b.view != view {
+		b.view, b.low = view, 0
+		clear(b.seqs)
+	}
+	if b.aheadView != view {
+		return
+	}
+	for seq, early := range b.ahead {
+		held := b.seqs[seq]
+		if held == nil {
+			b.seqs[seq] = early
+			continue
+		}
+		for sender, m := range early.prepares {
+			if _, later := held.prepares[sender]; !later {
+				held.prepares[sender] = m
+			}
+		}
+		for sender, m := range early.commits {
+			if _, later := held.commits[sender]; !later {
+				held.commits[sender] = m
+			}
+		}
+	}
+	clear(b.ahead)
 }
 
 // Messages returns what is held for a sequence of the given view: the pre-prepare first, then the prepares
@@ -121,13 +193,17 @@ func (b *MessageBacklog) Messages(view, seq uint64) []*incMsg {
 	return msgs
 }
 
-// Advance forgets the sequences below low, which the node delivered.
+// Advance forgets the sequences below low, which the node delivered. A view calls it when it starts, before it
+// reads its first sequences: the votes kept ahead for that view are then held as its messages.
 func (b *MessageBacklog) Advance(view, low uint64) {
 	if b == nil {
 		return
 	}
 	b.lock.Lock()
 	defer b.lock.Unlock()
+	if b.aheadView == view && len(b.ahead) > 0 {
+		b.enter(view)
+	}
 	if b.view == view {
 		b.advance(low)
 	}

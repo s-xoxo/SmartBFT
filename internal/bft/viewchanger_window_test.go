@@ -313,7 +313,10 @@ func TestPrepareViewDataMultiInFlight(t *testing.T) {
 			reqTimer := &mocks.RequestsTimer{}
 			reqTimer.On("StopTimers")
 			controller := &mocks.ViewController{}
-			controller.On("AbortView", mock.Anything)
+			controller.On("AbortView", mock.Anything, mock.Anything)
+			controller.On("AbortViewAndHold", mock.Anything, mock.Anything, mock.Anything).Return(true)
+			controller.On("ReleaseViewWrite")
+			controller.On("LeaveView", mock.Anything)
 			checkpoint := types.Checkpoint{}
 			checkpoint.Set(lastDecision, lastDecisionSignatures)
 			state := &mocks.State{}
