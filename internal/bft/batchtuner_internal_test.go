@@ -62,14 +62,14 @@ func (b *recordingBatcher) calls() int {
 	return len(b.history)
 }
 
-// fakePoolStats returns whatever backlog and oldest age a test sets.
+// fakePoolStats returns whatever backlog and oldest age (of the requests not in flight) a test sets.
 type fakePoolStats struct {
 	size int
 	age  time.Duration
 }
 
-func (p *fakePoolStats) Size() int                { return p.size }
-func (p *fakePoolStats) OldestAge() time.Duration { return p.age }
+func (p *fakePoolStats) Waiting() int                    { return p.size }
+func (p *fakePoolStats) OldestWaitingAge() time.Duration { return p.age }
 
 // counterRecorder is a metrics provider that sums what is added to its counters, keyed by name and label values.
 type counterRecorder struct {
@@ -115,6 +115,7 @@ type tunerHarness struct {
 	pool     *fakePoolStats
 	counters *counterRecorder
 	clock    time.Time
+	seq      uint64 // the sequence of the last proposed batch
 }
 
 func newTunerHarness(t *testing.T, cfg TunerConfig) *tunerHarness {
@@ -138,15 +139,22 @@ func newTunerHarness(t *testing.T, cfg TunerConfig) *tunerHarness {
 
 func (h *tunerHarness) advance(d time.Duration) { h.clock = h.clock.Add(d) }
 
-// decide proposes a batch of n requests of 10 bytes with the current parameters and decides it after latency.
-func (h *tunerHarness) decide(n int, latency time.Duration) {
+// propose proposes a batch of n requests of 10 bytes with the current parameters and returns its sequence.
+func (h *tunerHarness) propose(n int) uint64 {
 	batch := make([][]byte, n)
 	for i := range batch {
 		batch[i] = make([]byte, 10)
 	}
-	h.tuner.OnBatch(batch, h.batcher.BatchParams())
+	h.seq++
+	h.tuner.OnBatch(h.seq, batch, h.batcher.BatchParams())
+	return h.seq
+}
+
+// decide proposes a batch of n requests of 10 bytes with the current parameters and decides it after latency.
+func (h *tunerHarness) decide(n int, latency time.Duration) {
+	seq := h.propose(n)
 	h.advance(latency)
-	h.tuner.OnDecision()
+	h.tuner.OnDecision(seq)
 }
 
 func (h *tunerHarness) c() uint64              { return h.batcher.BatchParams().MaxMsgCount }
@@ -517,16 +525,16 @@ func TestTunerResetOnStartView(t *testing.T) {
 		h.decide(int(h.c()), 5*time.Millisecond)
 	}
 	require.Equal(t, uint64(10), h.c())
-	h.tuner.OnBatch([][]byte{{1}}, h.batcher.BatchParams()) // pending
+	pending := h.propose(1)
 
 	h.tuner.Reset()
 	require.Equal(t, BatchParams{MaxMsgCount: 3, MaxSizeBytes: cfg.SFixed, Timeout: 10 * time.Millisecond}, h.batcher.BatchParams())
-	require.Nil(t, h.tuner.pending)
+	require.Empty(t, h.tuner.inFlight)
 	require.Zero(t, h.tuner.lFast)
 	require.Zero(t, h.tuner.decisions)
 
 	calls := h.batcher.calls()
-	h.tuner.OnDecision() // no sample after the reset
+	h.tuner.OnDecision(pending) // no sample after the reset
 	require.Equal(t, calls, h.batcher.calls())
 
 	// A Reset at the initial state still publishes, so the batcher is known to hold (CInit, T0).
@@ -539,11 +547,107 @@ func TestTunerIgnoresDecisionWithoutSample(t *testing.T) {
 	h := newTunerHarness(t, TunerConfigFromConfiguration(fastLikeConfig))
 	h.pool.size = 5
 	h.pool.age = time.Hour // even an old request does not matter without a sample
-	for range 10 {
-		h.tuner.OnDecision()
+	for seq := range uint64(10) {
+		h.tuner.OnDecision(seq)
 	}
 	require.Zero(t, h.batcher.calls())
 	require.Zero(t, h.guardTrips(api.GuardDrain))
+}
+
+// TestTunerMatchesDecisionToItsProposal: with several proposals in flight every decision is matched to the sample of
+// its own proposal, so the latency estimate is the propose-to-decide latency of a proposal (100ms here) and not
+// the time since the last proposal was made (10ms), which is what a single pending sample would measure.
+func TestTunerMatchesDecisionToItsProposal(t *testing.T) {
+	h := newTunerHarness(t, TunerConfigFromConfiguration(fastLikeConfig))
+	const interval, latency = 10 * time.Millisecond, 100 * time.Millisecond
+
+	// One proposal every 10ms, each decided 100ms after it was proposed: ten are in flight at any time.
+	inFlight := []uint64{}
+	for range latency / interval {
+		inFlight = append(inFlight, h.propose(2))
+		h.advance(interval)
+	}
+	for range 50 {
+		h.tuner.OnDecision(inFlight[0])
+		inFlight = append(inFlight[1:], h.propose(2))
+		require.InDelta(t, latency.Seconds(), h.tuner.lFast, 1e-9)
+		h.advance(interval)
+	}
+	require.Len(t, h.tuner.inFlight, len(inFlight))
+	require.Zero(t, h.guardTrips(api.GuardLatency))
+}
+
+// TestTunerDropsSamplesOfUndecidedProposals: a decision without a sample changes nothing and keeps the samples of
+// later proposals; a decision drops the samples of earlier proposals that were never decided; a proposal with a
+// sequence that was already proposed replaces the sample of that sequence and of every later one.
+func TestTunerDropsSamplesOfUndecidedProposals(t *testing.T) {
+	h := newTunerHarness(t, TunerConfigFromConfiguration(fastLikeConfig))
+	h.seq = 10
+	first, second, third := h.propose(1), h.propose(1), h.propose(1)
+
+	h.tuner.OnDecision(first - 1) // a proposal the view restored: decided before anything this tuner proposed
+	require.Len(t, h.tuner.inFlight, 3)
+	require.Zero(t, h.tuner.decisions)
+
+	h.advance(20 * time.Millisecond)
+	h.tuner.OnDecision(second) // the first one was not decided
+	require.Len(t, h.tuner.inFlight, 1)
+	require.Equal(t, third, h.tuner.inFlight[0].seq)
+	require.Equal(t, 1, h.tuner.decisions)
+	require.InDelta(t, 0.02, h.tuner.lFast, 1e-9)
+
+	h.seq = second // the view restarted from the sequence after the first: the third is proposed again
+	require.Equal(t, third, h.propose(1))
+	require.Len(t, h.tuner.inFlight, 1)
+	h.advance(40 * time.Millisecond)
+	h.tuner.OnDecision(third)
+	require.Empty(t, h.tuner.inFlight)
+	require.InDelta(t, 0.3*0.04+0.7*0.02, h.tuner.lFast, 1e-9, "the latency of the proposal that replaced the third")
+}
+
+// TestTunerActsOnceOnBatchesBuiltBeforeAChange: with four proposals in flight a latency rise trips the latency guard
+// once: the three batches that were in flight when the count was reduced were built with the previous count, so
+// their decisions (as slow as the one that tripped the guard) do not reduce it again. They do not count as
+// evidence of full batches either. The batches built with the new count are judged again.
+func TestTunerActsOnceOnBatchesBuiltBeforeAChange(t *testing.T) {
+	cfg := TunerConfigFromConfiguration(fastLikeConfig).WithOverrides(TunerConfig{CInit: 10, RefWindow: 5})
+	h := newTunerHarness(t, cfg)
+	h.pool.size = 0 // no backlog: R1 does not fire, C stays at 10 until the guard trips
+	const depth = 4
+
+	inFlight := []uint64{}
+	for i := range depth {
+		if i > 0 {
+			h.advance(5 * time.Millisecond)
+		}
+		inFlight = append(inFlight, h.propose(int(h.c())))
+	}
+	step := func(latency time.Duration) {
+		h.advance(latency)
+		h.tuner.OnDecision(inFlight[0])
+		inFlight = append(inFlight[1:], h.propose(int(h.c())))
+	}
+	for range 20 {
+		step(5 * time.Millisecond) // each proposal is decided 20ms after it was proposed
+	}
+	require.Equal(t, uint64(10), h.c())
+	require.Zero(t, h.guardTrips(api.GuardLatency))
+
+	// The rounds become ten times slower. The estimate needs two decisions to exceed twice its minimum.
+	for h.guardTrips(api.GuardLatency) == 0 {
+		step(50 * time.Millisecond)
+	}
+	require.Equal(t, uint64(7), h.c())
+	// The next three decisions are of batches of 10 built before the reduction: no second trip.
+	for range depth - 1 {
+		step(50 * time.Millisecond)
+		require.Equal(t, uint64(7), h.c())
+	}
+	require.InDelta(t, 1, h.guardTrips(api.GuardLatency), 0)
+	// The first batch built with a count of 7 is judged: the latency is still above the reference.
+	step(50 * time.Millisecond)
+	require.Equal(t, uint64(5), h.c())
+	require.InDelta(t, 2, h.guardTrips(api.GuardLatency), 0)
 }
 
 // TestTunerBounded (property): under random inputs every published parameter set is within the bounds and

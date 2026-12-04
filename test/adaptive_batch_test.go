@@ -37,7 +37,14 @@ type adaptiveCluster struct {
 
 func newAdaptiveCluster(t *testing.T, adaptive bool, tunerConfig *consensus.TunerConfig) *adaptiveCluster {
 	t.Helper()
+	return newAdaptiveClusterWithDepth(t, adaptive, 1, tunerConfig)
+}
+
+// newAdaptiveClusterWithDepth is newAdaptiveCluster with the given pipeline depth.
+func newAdaptiveClusterWithDepth(t *testing.T, adaptive bool, depth uint64, tunerConfig *consensus.TunerConfig) *adaptiveCluster {
+	t.Helper()
 	cfg := fastConfig
+	cfg.PipelineDepthMax = depth
 	cfg.SyncOnStart = true
 	cfg.AdaptiveBatch = adaptive
 	cfg.ViewChangeTimeout = 10 * time.Second
@@ -201,6 +208,32 @@ func TestAdaptiveBatchGrowsUnderLoad(t *testing.T) {
 	// The leader logged the growth: at least one adjustment that is not a reset, up to the configured maximum.
 	c.waitForTunerLog("the leader to grow the batch count to the configured maximum", "max count 10,")
 	require.Greater(t, c.tunerN.Load(), int64(1))
+}
+
+// TestAdaptiveBatchGrowsUnderLoadPipelined: the same with four proposals in flight. The leader starts at CInit,
+// grows the count to the configured maximum under a burst that keeps a backlog and relaxes when the load is gone,
+// while every node delivers the same requests in the same order exactly once. The burst is long enough for the
+// latency guard to be armed (RefWindow 20), so the decisions are matched to the samples of several proposals in
+// flight all the way through the control law.
+func TestAdaptiveBatchGrowsUnderLoadPipelined(t *testing.T) {
+	t.Parallel()
+	const depth = 4
+	c := newAdaptiveClusterWithDepth(t, true, depth, &consensus.TunerConfig{K: 1, RefWindow: 20, IdleAfter: 50 * time.Millisecond})
+	defer c.shutdown()
+	require.Equal(t, uint64(depth), c.nodes[0].Consensus.Config.PipelineDepthMax)
+
+	const clients, perClient = 4, 150
+	c.submitInBackground(clients, perClient, "erin")
+	all := c.collect(clients * perClient)
+	requireIdenticalAndUnique(t, all)
+
+	leaderRecords := all[0]
+	require.LessOrEqual(t, len(leaderRecords[0].Batch.Requests), adaptiveCInit, "the first batch is bounded by CInit")
+	biggest := maxBatchSize(leaderRecords)
+	require.Greater(t, biggest, adaptiveCInit, "the batch count grew above CInit under load")
+	require.LessOrEqual(t, biggest, int(fastConfig.RequestBatchMaxCount), "the batch count never exceeds the configured maximum")
+
+	c.waitForTunerLog("the leader to relax the batch count back to CInit", "(RELAX)", fmt.Sprintf("max count %d,", adaptiveCInit))
 }
 
 // TestAdaptiveBatchRelaxesWhenIdle: after the load is gone the leader relaxes back to CInit, so the first batch of a
