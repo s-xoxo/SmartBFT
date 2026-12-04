@@ -531,7 +531,11 @@ func TestViewInOrderDeliver(t *testing.T) {
 	}
 	require.InDelta(t, 2.0, f.metrics.gauge("view_in_flight_proposals"), 0)
 
-	// The second sequence is committed first, and waits.
+	// The first sequence is prepared, and the second is committed first: it waits.
+	for _, sender := range []uint64{3, 4} {
+		v.HandleMessage(sender, prepareMsg(low, first.Digest(), false))
+	}
+	require.Equal(t, low, f.comm.nextBroadcast(t, "the commit of the first sequence").GetCommit().GetSeq())
 	f.prepareAndCommit(t, low+1, second.Digest(), 3, 4)
 	f.logs.waitFor(t, fmt.Sprintf("2 processed commits for proposal with seq %d", low+1))
 	select {
@@ -542,7 +546,9 @@ func TestViewInOrderDeliver(t *testing.T) {
 	require.Equal(t, ViewSequence{ViewActive: true, ProposalSeq: low}, viewSequenceOf(v))
 
 	// The first sequence is committed: both are delivered, in order.
-	f.prepareAndCommit(t, low, first.Digest(), 3, 4)
+	for _, sender := range []uint64{3, 4} {
+		v.HandleMessage(sender, commitMsg(low, first.Digest(), sender, false))
+	}
 	for _, expected := range []types.Proposal{first, second} {
 		decision := f.decider.next(t, "a decision")
 		require.Equal(t, expected, decision.proposal)
@@ -554,6 +560,51 @@ func TestViewInOrderDeliver(t *testing.T) {
 	require.Equal(t, 1, f.logs.count(fmt.Sprintf("Sequence: %d-->%d", low+1, low+2)))
 	require.InDelta(t, 0.0, f.metrics.gauge("view_in_flight_proposals"), 0)
 	require.Equal(t, uint64(0), v.inFlightCount())
+}
+
+// TestViewCommitWaitsForLowerSequences covers the order of commit signatures: a node that holds a prepare
+// quorum for low+1 and low+2 while low is only proposed signs no commit and writes no commit record; once low
+// is prepared the three commits are signed in order. A commit quorum above a sequence that a view change may
+// still discard would otherwise outlive the view (see stepWindow). With a depth of one there is nothing below.
+func TestViewCommitWaitsForLowerSequences(t *testing.T) {
+	f := newWindowView(2, 3)
+	v := f.view
+	v.Start()
+	defer v.Abort()
+
+	low := windowLow
+	proposals := make([]types.Proposal, 3)
+	for i := range proposals {
+		seq := low + uint64(i)
+		proposals[i] = windowProposal(seq, windowDecisionsFor(seq))
+		v.HandleMessage(windowLeader, prePrepareMsg(seq, proposals[i]))
+		require.Equal(t, seq, f.comm.nextBroadcast(t, "a prepare").GetPrepare().GetSeq())
+	}
+
+	for _, seq := range []uint64{low + 1, low + 2} {
+		for _, sender := range []uint64{3, 4} {
+			v.HandleMessage(sender, prepareMsg(seq, proposals[seq-low].Digest(), false))
+		}
+	}
+	// A message above the accepted window is logged once it is processed, after the prepares above: a probe.
+	probe := low + 4*3 + 1
+	v.HandleMessage(3, prepareMsg(probe, "d", false))
+	f.logs.waitFor(t, fmt.Sprintf("2 got message from 3 with sequence %d but our sequence is %d", probe, low))
+	require.Equal(t, 3, f.comm.broadcastCount(), "no commit may be signed above sequence %d before it is prepared", low)
+	require.Equal(t, []uint64{low, low + 1, low + 2}, f.state.savedSequences(), "only the three pre-prepares are persisted")
+
+	// One prepare for the lowest sequence is not a quorum yet.
+	v.HandleMessage(3, prepareMsg(low, proposals[0].Digest(), false))
+	v.HandleMessage(4, prepareMsg(probe+1, "d", false))
+	f.logs.waitFor(t, fmt.Sprintf("2 got message from 4 with sequence %d but our sequence is %d", probe+1, low))
+	require.Equal(t, 3, f.comm.broadcastCount())
+
+	v.HandleMessage(4, prepareMsg(low, proposals[0].Digest(), false))
+	for i := range proposals {
+		commit := f.comm.nextBroadcast(t, "a commit")
+		require.NotNil(t, commit.GetCommit(), "expected a commit, got %s", MsgToString(commit))
+		require.Equal(t, low+uint64(i), commit.GetCommit().GetSeq())
+	}
 }
 
 // TestViewFollowerPreparePrecondition covers the prefix rule (D2, I12): a follower that holds the pre-prepare

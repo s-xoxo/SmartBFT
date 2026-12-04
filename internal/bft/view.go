@@ -552,8 +552,17 @@ func (v *View) waitsInBacklog(seq uint64) bool {
 }
 
 // stepWindow steps every sequence in [low, low+W) once, in order, stopping at the first gap.
+//
+// A commit is signed for a sequence only once every lower sequence of the window is prepared here (or beyond).
+// A view change keeps the sequences up to the first one that no quorum member reports as prepared and discards
+// the rest; a commit signed above a sequence that is merely proposed could gather a quorum of signatures and
+// then be discarded, leaving two signed proposals for one sequence. With this order, a quorum of commits for a
+// sequence means f+1 correct nodes prepared every sequence below it, so none of those can be judged undecided.
+// Prepares are still sent and counted for the whole window at once. With a depth of one there is no lower
+// sequence and nothing changes.
 func (v *View) stepWindow() {
 	low, depth := v.ProposalSequence, v.depth()
+	lowerPrepared := true
 	for seq := low; seq < low+depth; seq++ {
 		slot := v.slots[seq]
 		if slot == nil {
@@ -575,7 +584,12 @@ func (v *View) stepWindow() {
 				v.Comm.BroadcastConsensus(slot.lastBroadcastSent) // broadcast here serves also recovery
 				slot.prepareBroadcast = true
 			}
-			v.stepPrepares(slot)
+			if lowerPrepared {
+				v.stepPrepares(slot)
+			}
+		}
+		if slot.phase < slotPrepared {
+			lowerPrepared = false // the prepares of the sequences above stay queued until this one is prepared
 		}
 		if slot.phase == slotPrepared {
 			if !slot.commitBroadcast {
