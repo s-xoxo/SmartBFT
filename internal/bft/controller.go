@@ -118,7 +118,8 @@ type Controller struct {
 	// proposes nothing after a barrier until it is delivered. nil means no proposal is a barrier.
 	Barrier api.PipelineBarrier
 	// Backlog keeps the pre-prepares and votes this node receives as a follower outside the view, for the
-	// view that starts after a synchronization (MessageBacklog); nil with a depth of one.
+	// view that starts after a synchronization, and the votes of the next view that arrive before this node
+	// installed it (MessageBacklog); nil with a depth of one.
 	Backlog     *MessageBacklog
 	RequestPool RequestPool
 	Batcher     Batcher
@@ -423,8 +424,12 @@ func (c *Controller) ProcessMessages(sender uint64, m *protos.Message) {
 		view := c.currView
 		c.currViewLock.RUnlock()
 		if c.Backlog != nil { // before the view gets the message, so that what the view drops is held
+			viewNum := c.getCurrentViewNumber()
 			if leader := c.leaderID(); leader != c.ID {
-				c.Backlog.Add(c.getCurrentViewNumber(), leader, sender, m)
+				c.Backlog.Add(viewNum, leader, sender, m)
+			}
+			if viewNumber(m) > viewNum { // a vote of the next view, which this node has not installed yet
+				c.Backlog.AddAhead(viewNum, c.latestSeq(), sender, m)
 			}
 		}
 		view.HandleMessage(sender, m)

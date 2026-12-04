@@ -143,3 +143,70 @@ func TestMessageBacklogWindow(t *testing.T) {
 	b.Add(0, leader, 2, backlogCommit(0, 10000))
 	require.Empty(t, b.Messages(0, 10000))
 }
+
+// The votes of the view after the node's are kept while the node has not installed it, and are messages of that
+// view once the node is in it, whether a view tells so when it starts (Advance) or a message of it arrives.
+func TestMessageBacklogKeepsVotesOfTheNextView(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		enter func(b *MessageBacklog)
+		held  int
+	}{
+		{name: "the view starts", enter: func(b *MessageBacklog) { b.Advance(2, 6) }, held: 3},
+		{name: "a message of the view arrives", enter: func(b *MessageBacklog) { b.Add(2, 3, 1, backlogPrepare(2, 6, "a")) }, held: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewMessageBacklog(4)
+			b.Add(1, 2, 2, backlogPrePrepare(1, 5))
+
+			// The node is in view 1 and delivered sequence 5.
+			prepare3, prepare4, commit4 := backlogPrepare(2, 6, "a"), backlogPrepare(2, 6, "a"), backlogCommit(2, 6)
+			b.AddAhead(1, 5, 4, commit4)
+			b.AddAhead(1, 5, 4, prepare4)
+			b.AddAhead(1, 5, 3, prepare3)
+			b.AddAhead(1, 5, 3, backlogPrepare(2, 7, "b"))
+			b.AddAhead(1, 5, 3, backlogPrePrepare(2, 6))        // a pre-prepare is not kept
+			b.AddAhead(1, 5, 3, backlogPrepare(3, 6, "a"))      // nor a vote of a view further ahead
+			b.AddAhead(1, 5, 3, backlogPrepare(1, 6, "a"))      // nor one of the node's view
+			b.AddAhead(1, 5, 3, backlogPrepare(2, 4, "a"))      // nor one of a delivered sequence
+			b.AddAhead(1, 5, 3, backlogPrepare(2, 5+16*4, "a")) // nor one above what the backlog holds
+			require.Empty(t, b.Messages(2, 6), "the node is not in view 2 yet")
+			require.Len(t, b.Messages(1, 5), 1, "what is held for the node's view stays")
+
+			tc.enter(b)
+			msgs := b.Messages(2, 6)
+			require.Len(t, msgs, tc.held)
+			require.Same(t, prepare4, msgs[tc.held-2].Message)
+			require.Same(t, commit4, msgs[tc.held-1].Message)
+			require.Len(t, b.Messages(2, 7), 1)
+			require.Empty(t, b.Messages(2, 4))
+			require.Empty(t, b.Messages(2, 5+16*4))
+			require.Empty(t, b.Messages(1, 5), "the node left view 1")
+		})
+	}
+}
+
+// The votes kept ahead are those of one view: a vote of the view after another one replaces them, and a nil
+// backlog keeps none.
+func TestMessageBacklogKeepsOneViewAhead(t *testing.T) {
+	var none *MessageBacklog
+	none.AddAhead(0, 0, 1, backlogPrepare(1, 1, "a"))
+
+	b := NewMessageBacklog(4)
+	b.AddAhead(1, 5, 3, backlogPrepare(2, 6, "a"))
+	b.AddAhead(2, 5, 3, backlogPrepare(3, 6, "a")) // the node moved to view 2 without reading them
+	b.Advance(2, 6)
+	require.Empty(t, b.Messages(2, 6))
+	b.Advance(3, 6)
+	require.Len(t, b.Messages(3, 6), 1)
+
+	// A vote that arrives again in the view does not give way to the one kept ahead.
+	early, again := backlogCommit(4, 7), backlogCommit(4, 7)
+	b.AddAhead(3, 6, 2, early)
+	b.Add(4, 1, 2, again)
+	b.AddAhead(3, 6, 2, early)
+	b.Advance(4, 6)
+	msgs := b.Messages(4, 7)
+	require.Len(t, msgs, 1)
+	require.Same(t, again, msgs[0].Message)
+}
