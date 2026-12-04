@@ -452,6 +452,65 @@ func (ifp *InFlightData) clearAbove(seq uint64) {
 	}
 }
 
+// forgetStale forgets the proposals in flight above the given sequence that do not follow the proposal that
+// was decided at it (or that a view change is about to commit at it). With several proposals in flight a
+// proposal is built on the ones below it, and this node may still hold proposals that were built on something
+// else:
+//
+//   - proposals of an earlier view than the decided one. The view of the decided proposal proposed that
+//     sequence anew, so the view change that started it discarded everything from that sequence on, which it
+//     could not have done had one of those proposals gathered a commit quorum (a node signs a commit only after
+//     it prepared every lower sequence, and reports those to the view change);
+//   - proposals of the view of this node's own proposal for that sequence, when that one is not the decided
+//     one: they follow a proposal that was never decided.
+//
+// Left in place, such a proposal would be reported to the next view change as in flight, and with the same
+// claim from f more nodes be committed after a proposal it does not follow. It returns the sequences it
+// dropped, lowest first. It does nothing without KeepEvidence (a depth of one has a single proposal in flight).
+func (ifp *InFlightData) forgetStale(seq uint64, decided types.Proposal) []uint64 {
+	if ifp == nil || !ifp.KeepEvidence {
+		return nil
+	}
+	decidedMD := &protos.ViewMetadata{}
+	if err := proto.Unmarshal(decided.Metadata, decidedMD); err != nil {
+		return nil
+	}
+
+	ifp.lock.Lock()
+	defer ifp.lock.Unlock()
+
+	viewOf := func(entry *inFlightProposalData) (uint64, bool) {
+		md := &protos.ViewMetadata{}
+		if err := proto.Unmarshal(entry.proposal.Metadata, md); err != nil {
+			return 0, false
+		}
+		return md.GetViewId(), true
+	}
+
+	var orphanedView uint64
+	orphaned := false
+	if own, exists := ifp.entries[seq]; exists && own.proposal.Digest() != decided.Digest() {
+		orphanedView, orphaned = viewOf(own)
+	}
+
+	var dropped []uint64
+	for s, entry := range ifp.entries {
+		if s <= seq {
+			continue
+		}
+		view, known := viewOf(entry)
+		if !known {
+			continue
+		}
+		if view < decidedMD.GetViewId() || (orphaned && view == orphanedView) {
+			delete(ifp.entries, s)
+			dropped = append(dropped, s)
+		}
+	}
+	slices.Sort(dropped)
+	return dropped
+}
+
 func (ifp *InFlightData) clear() {
 	ifp.lock.Lock()
 	defer ifp.lock.Unlock()
@@ -597,6 +656,7 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 	if viewNum > view.Number {
 		view.Number = viewNum
 		view.DecisionsInView = decisionsInView
+		pm.dropRestoredOfEarlierView(view)
 	}
 
 	pm.built, pm.lastView, pm.lastLeader = true, view.Number, leader
@@ -608,6 +668,22 @@ func (pm *ProposalMaker) NewProposer(leader, proposalSequence, viewNum, decision
 	view.MetricsView.Phase.Set(float64(view.Phase))
 
 	return view, view.Phase
+}
+
+// dropRestoredOfEarlierView takes the proposals restored from the WAL out of a view that starts with a later
+// number than theirs: the node moved to that view (by a sync, which writes no record) before it stopped. They
+// are proposals of another leader's view and cannot be continued in this one, where they would hold the
+// sequences the leader of this view proposes for. They stay in the in-flight data, which is where the next view
+// change looks for them. With a depth of one the restored proposal is kept in the view, as it always was.
+func (pm *ProposalMaker) dropRestoredOfEarlierView(view *View) {
+	if pm.PipelineDepth <= 1 || len(view.restored) == 0 {
+		return
+	}
+	pm.Logger.Infof("Not continuing the %d proposals restored from view %d, sequences %d to %d, in view %d",
+		len(view.restored), view.restored[0].view, view.restored[0].seq, view.restored[len(view.restored)-1].seq, view.Number)
+	view.restored = nil
+	view.restoredCount = 0
+	view.Phase = COMMITTED
 }
 
 // takeOverInFlight gives a view that restarts with the number and the leader of the one before it (after a

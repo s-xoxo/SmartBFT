@@ -1389,27 +1389,44 @@ func (v *View) recordFollowerVote(sender, seq uint64, m *protos.Message) {
 	}
 }
 
-// updateFollowerLag computes, after a delivery, how far the slowest follower that can still catch up lags
-// behind the low watermark: the number of delivered sequences above the highest one it voted for. A
-// follower that lags by more than followerLagLimit no longer keeps what the leader sends and has to sync
-// (or is down); waiting for it does not help, so it is left out.
+// updateFollowerLag computes, after a delivery, how far the followers lag behind the low watermark: the
+// number of delivered sequences above the highest one a follower voted for. The f followers furthest behind
+// are left out, so that f nodes cannot lower the depth by withholding their votes, and so is a follower that
+// lags by more than followerLagLimit: it no longer keeps what the leader sends and has to sync (or is down),
+// and waiting for it does not help. What is reported is the largest lag among the rest.
+//
+// With N = 3f+1 or 3f+2 the followers that are left make up the quorum with the leader, and a delivery needs
+// the vote of each of them: the lag is then always zero. It can be above zero only with N = 3f+3.
 func (v *View) updateFollowerLag() {
 	if v.followerNext == nil {
 		return
 	}
 	low, limit := v.ProposalSequence, followerLagLimit(v.depth())
-	var lag uint64
+	lags := make([]uint64, 0, len(v.followerNext))
 	for _, next := range v.followerNext {
-		if next >= low || low-next > limit {
+		if next >= low {
+			lags = append(lags, 0)
 			continue
 		}
-		lag = max(lag, low-next)
+		lags = append(lags, low-next)
+	}
+	slices.Sort(lags)
+	_, f := computeQuorum(v.N)
+	lags = lags[:max(len(lags)-f, 0)]
+
+	var lag uint64
+	for _, behind := range slices.Backward(lags) {
+		if behind <= limit {
+			lag = behind
+			break
+		}
 	}
 	v.followerLag.Store(lag)
 }
 
-// FollowerLag returns how far the slowest follower that can still catch up lags behind this leader, as of
-// the last delivery. It is zero on a follower, with a depth of one, and without AdaptiveDepth.
+// FollowerLag returns how far the followers that can still catch up lag behind this leader as of the last
+// delivery, not counting the f furthest behind. It is zero on a follower, with a depth of one, and without
+// AdaptiveDepth.
 func (v *View) FollowerLag() uint64 {
 	return v.followerLag.Load()
 }

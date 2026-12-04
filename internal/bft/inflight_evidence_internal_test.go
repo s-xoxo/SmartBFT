@@ -6,6 +6,7 @@
 package bft
 
 import (
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -413,6 +414,169 @@ func TestViewChangerRecordsCarriedCommit(t *testing.T) {
 
 			close(vc.stopChan)
 			require.False(t, <-done)
+		})
+	}
+}
+
+// proposalOfView is windowProposal with another view number.
+func proposalOfView(view, seq uint64) types.Proposal {
+	p := windowProposal(seq, windowDecisionsFor(seq))
+	p.Metadata = MarshalOrPanic(&protos.ViewMetadata{ViewId: view, LatestSequence: seq, DecisionsInView: windowDecisionsFor(seq)})
+	return p
+}
+
+// TestInFlightForgetStale covers what a node forgets when a proposal is decided: the proposals above it that
+// were built on something else, and nothing more.
+func TestInFlightForgetStale(t *testing.T) {
+	low := windowLow
+	sequences := func(ifp *InFlightData) []uint64 {
+		var all []uint64
+		for _, e := range ifp.inFlightEntries() {
+			all = append(all, e.seq)
+		}
+		return all
+	}
+
+	t.Run("proposals of an earlier view than the decided one", func(t *testing.T) {
+		ifp := &InFlightData{KeepEvidence: true}
+		decided := proposalOfView(2, low)
+		ifp.StoreProposalAt(low, decided)
+		ifp.StoreProposalAt(low+1, proposalOfView(1, low+1))
+		require.True(t, ifp.StorePrepares(1, low+1))
+		ifp.StoreProposalAt(low+2, proposalOfView(2, low+2))
+		ifp.StoreProposalAt(low+3, proposalOfView(0, low+3))
+
+		require.Equal(t, []uint64{low + 1, low + 3}, ifp.forgetStale(low, decided))
+		require.Equal(t, []uint64{low, low + 2}, sequences(ifp))
+		require.Empty(t, ifp.forgetStale(low, decided))
+	})
+
+	t.Run("proposals that follow this node's proposal, which was not the decided one", func(t *testing.T) {
+		ifp := &InFlightData{KeepEvidence: true}
+		// The decided proposal is of an earlier view than what this node holds: a view change carried it.
+		decided := proposalOfView(0, low)
+		ifp.StoreProposalAt(low, proposalOfView(1, low))
+		ifp.StoreProposalAt(low+1, proposalOfView(1, low+1))
+		ifp.StoreProposalAt(low+2, proposalOfView(2, low+2))
+
+		require.Equal(t, []uint64{low + 1}, ifp.forgetStale(low, decided))
+		require.Equal(t, []uint64{low, low + 2}, sequences(ifp), "the proposal of the decided sequence is left to the caller")
+	})
+
+	t.Run("nothing to compare with", func(t *testing.T) {
+		ifp := &InFlightData{KeepEvidence: true}
+		ifp.StoreProposalAt(low+1, proposalOfView(1, low+1))
+		ifp.StoreProposalAt(low+2, proposalOfView(1, low+2))
+		// The node holds nothing for the decided sequence, and the decided proposal is of the same view.
+		require.Empty(t, ifp.forgetStale(low, proposalOfView(1, low)))
+		require.Equal(t, []uint64{low + 1, low + 2}, sequences(ifp))
+		// What is at or below the decided sequence is not its business.
+		require.Empty(t, ifp.forgetStale(low+2, proposalOfView(5, low+2)))
+		require.Equal(t, []uint64{low + 1, low + 2}, sequences(ifp))
+	})
+
+	t.Run("depth of one", func(t *testing.T) {
+		ifp := &InFlightData{}
+		ifp.StoreProposalAt(low+1, proposalOfView(0, low+1))
+		require.Empty(t, ifp.forgetStale(low, proposalOfView(3, low)))
+		require.Equal(t, []uint64{low + 1}, sequences(ifp))
+
+		var none *InFlightData
+		require.Empty(t, none.forgetStale(low, proposalOfView(3, low)))
+	})
+}
+
+// TestControllerForgetsStaleInFlightOnDecision checks that a delivery drops the proposals of an earlier view
+// that the node still held above the delivered one.
+func TestControllerForgetsStaleInFlightOnDecision(t *testing.T) {
+	low := windowLow
+	for _, depth := range []uint64{2, 1} {
+		t.Run(fmt.Sprintf("depth %d", depth), func(t *testing.T) {
+			c, _ := newWindowController(1, depth, &fakeProposerBuilder{phase: COMMITTED})
+			c.InFlight = &InFlightData{KeepEvidence: depth > 1}
+			decided := proposalOfView(1, low)
+			c.InFlight.StoreProposalAt(low, decided)
+			c.InFlight.StoreProposalAt(low+1, proposalOfView(0, low+1))
+
+			c.forgetStaleInFlight(decided)
+			_, held := preparedAt(c.InFlight, low+1)
+			require.Equal(t, depth == 1, held)
+		})
+	}
+}
+
+// refusingVerifier does not accept any proposal.
+type refusingVerifier struct {
+	fakeVerifier
+	verified int
+}
+
+func (r *refusingVerifier) VerifyProposal(types.Proposal) ([]types.RequestInfo, error) {
+	r.verified++
+	return nil, errors.New("the proposal does not follow the last decision")
+}
+
+// TestViewChangerVerifiesCarriedProposal checks that with a depth above one a node does not commit a proposal
+// of a view change's prefix that does not verify against its last decision, and that with a depth of one the
+// proposal is committed without being verified again.
+func TestViewChangerVerifiesCarriedProposal(t *testing.T) {
+	carried := prePrepareMsg(windowLow, windowProposal(windowLow, windowDecisionsFor(windowLow))).GetPrePrepare().GetProposal()
+	for _, tc := range []struct {
+		depth    uint64
+		verifier *refusingVerifier
+		follows  bool
+		verified int
+	}{
+		{depth: 2, verifier: &refusingVerifier{}, follows: false, verified: 1},
+		{depth: 1, verifier: &refusingVerifier{}, follows: true, verified: 0},
+	} {
+		vc := &ViewChanger{SelfID: 2, Logger: zap.NewNop().Sugar(), Verifier: tc.verifier, PipelineDepth: tc.depth}
+		require.Equal(t, tc.follows, vc.followsLastDecision(carried), "depth %d", tc.depth)
+		require.Equal(t, tc.verified, tc.verifier.verified, "depth %d", tc.depth)
+	}
+	accepting := &ViewChanger{SelfID: 2, Logger: zap.NewNop().Sugar(), Verifier: fakeVerifier{}, PipelineDepth: 2}
+	require.True(t, accepting.followsLastDecision(carried))
+}
+
+// TestProposerDropsRestoredOfEarlierView covers a node that restarts in a later view than the one its WAL
+// ends in (it moved there by a sync): with a depth above one the restored proposals are not continued in
+// the later view, and stay in the in-flight data for the next view change.
+func TestProposerDropsRestoredOfEarlierView(t *testing.T) {
+	low := windowLow
+	first := windowProposal(low, windowDecisionsFor(low))
+	second := windowProposal(low+1, windowDecisionsFor(low+1))
+	wal := func() [][]byte {
+		var entries [][]byte
+		for _, r := range []*protos.ProposedRecord{proposedRecordFor(low, first), proposedRecordFor(low+1, second)} {
+			entries = append(entries, MarshalOrPanic(&protos.SavedMessage{Content: &protos.SavedMessage_ProposedRecord{ProposedRecord: r}}))
+		}
+		return entries
+	}
+
+	for _, tc := range []struct {
+		name     string
+		depth    uint64
+		view     uint64
+		restored int
+		phase    Phase
+	}{
+		{name: "the view of the WAL", depth: 2, view: windowView, restored: 2, phase: PROPOSED},
+		{name: "a later view", depth: 2, view: windowView + 1, restored: 0, phase: COMMITTED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pm, state := newEvidenceProposalMaker(tc.depth)
+			state.Entries = wal()
+			proposer, phase := pm.NewProposer(windowLeader, low, tc.view, windowDecisions, windowQuorum)
+			v := proposer.(*View)
+			require.Equal(t, tc.phase, phase)
+			require.Len(t, v.restored, tc.restored)
+			require.Equal(t, tc.view, v.Number)
+			require.Equal(t, low, v.ProposalSequence)
+			// Either way the proposals are what this node reports to a view change.
+			_, held := preparedAt(pm.InFlight, low)
+			require.True(t, held)
+			_, held = preparedAt(pm.InFlight, low+1)
+			require.True(t, held)
 		})
 	}
 }
