@@ -67,17 +67,61 @@ func TestDepthGovernor(t *testing.T) {
 // sequences delivered past the last vote of a follower that stopped voting, and zero again once that follower
 // is too far behind to catch up without a sync.
 func TestViewFollowerLag(t *testing.T) {
-	// deliver proposes the sequence and delivers it with the votes of nodes 2 and 3.
-	deliver := func(t *testing.T, f *windowFixture, seq uint64) {
+	// deliver proposes the sequence and delivers it with the votes of the given followers.
+	deliver := func(t *testing.T, f *windowFixture, seq uint64, voters ...uint64) {
 		proposal := windowProposal(seq, windowDecisionsFor(seq))
 		f.view.Propose(proposal)
 		require.NotNil(t, f.comm.nextBroadcast(t, "a pre-prepare").GetPrePrepare())
 		require.NotNil(t, f.comm.nextBroadcast(t, "a prepare").GetPrepare())
-		f.prepareAndCommit(t, seq, proposal.Digest(), 2, 3)
+		f.prepareAndCommit(t, seq, proposal.Digest(), voters...)
 		f.decider.next(t, "a decision")
 	}
+	digestOf := func(seq uint64) string {
+		return windowProposal(seq, windowDecisionsFor(seq)).Digest()
+	}
 
-	t.Run("leader with adaptive depth", func(t *testing.T) {
+	t.Run("leader of six nodes", func(t *testing.T) {
+		// Six nodes tolerate one fault with a quorum of four: the leader delivers with nodes 2, 3 and 4, and
+		// of nodes 5 and 6 the one furthest behind is not counted.
+		const depth = 2
+		f := newWindowView(windowLeader, depth)
+		v := f.view
+		v.AdaptiveDepth = true
+		v.N, v.NodesList, v.Quorum = 6, []uint64{1, 2, 3, 4, 5, 6}, 4
+		v.Start()
+		defer v.Abort()
+
+		low := windowLow
+		// Node 6 never votes, and node 5 votes for the first sequence: nobody that counts lags.
+		v.HandleMessage(5, prepareMsg(low, digestOf(low), false))
+		deliver(t, f, low, 2, 3, 4)
+		require.Zero(t, v.FollowerLag())
+
+		// Node 5 stops voting: its lag grows by one with every delivery, up to the limit.
+		limit := followerLagLimit(depth)
+		for lag := uint64(1); lag <= limit; lag++ {
+			deliver(t, f, low+lag, 2, 3, 4)
+			require.Equal(t, lag, v.FollowerLag())
+		}
+		// Past the limit node 5 cannot catch up from what the leader sends, and is left out as well.
+		deliver(t, f, low+limit+1, 2, 3, 4)
+		require.Zero(t, v.FollowerLag())
+
+		// Node 5 is back (after a sync) and votes for the sequence in flight: it counts again, without a lag.
+		next := low + limit + 2
+		v.HandleMessage(5, commitMsg(next, digestOf(next), 5, false))
+		deliver(t, f, next, 2, 3, 4)
+		require.Zero(t, v.FollowerLag())
+		deliver(t, f, next+1, 2, 3, 4)
+		require.Equal(t, uint64(1), v.FollowerLag())
+
+		// Node 6 votes while node 5 does not: node 5 is now the one furthest behind, and is not counted.
+		v.HandleMessage(6, prepareMsg(next+2, digestOf(next+2), false))
+		deliver(t, f, next+2, 2, 3, 4)
+		require.Zero(t, v.FollowerLag())
+	})
+
+	t.Run("one follower of four nodes cannot make the leader see a lag", func(t *testing.T) {
 		const depth = 2
 		f := newWindowView(windowLeader, depth)
 		v := f.view
@@ -85,29 +129,11 @@ func TestViewFollowerLag(t *testing.T) {
 		v.Start()
 		defer v.Abort()
 
-		low := windowLow
-		// Node 4 votes for the first sequence: nobody lags.
-		v.HandleMessage(4, prepareMsg(low, windowProposal(low, windowDecisionsFor(low)).Digest(), false))
-		deliver(t, f, low)
-		require.Zero(t, v.FollowerLag())
-
-		// Node 4 stops voting: its lag grows by one with every delivery, up to the limit.
-		limit := followerLagLimit(depth)
-		for lag := uint64(1); lag <= limit; lag++ {
-			deliver(t, f, low+lag)
-			require.Equal(t, lag, v.FollowerLag())
+		// Node 4 never votes. The other two followers are the ones the quorum waits for.
+		for seq := windowLow; seq <= windowLow+2*followerLagLimit(depth); seq++ {
+			deliver(t, f, seq, 2, 3)
+			require.Zero(t, v.FollowerLag())
 		}
-		// Past the limit node 4 cannot catch up from what the leader sends, and is left out.
-		deliver(t, f, low+limit+1)
-		require.Zero(t, v.FollowerLag())
-
-		// Node 4 is back (after a sync) and votes for the sequence in flight: it counts again, without a lag.
-		next := low + limit + 2
-		v.HandleMessage(4, commitMsg(next, windowProposal(next, windowDecisionsFor(next)).Digest(), 4, false))
-		deliver(t, f, next)
-		require.Zero(t, v.FollowerLag())
-		deliver(t, f, next+1)
-		require.Equal(t, uint64(1), v.FollowerLag())
 	})
 
 	t.Run("not tracked without adaptive depth, with a depth of one, or on a follower", func(t *testing.T) {

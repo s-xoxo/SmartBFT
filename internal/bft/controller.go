@@ -87,8 +87,9 @@ type PipelineView interface {
 	// LastProposal is the last proposal of the view: the last one proposed in it, or before any the highest
 	// of the proposals in flight it started with. nil if it has none.
 	LastProposal() *types.Proposal
-	// FollowerLag is how far the slowest follower that can still catch up lags behind the leader of the
-	// view, in delivered sequences; zero unless the view tracks it (Configuration.AdaptiveDepth).
+	// FollowerLag is how far the followers that can still catch up lag behind the leader of the view, in
+	// delivered sequences, not counting the f furthest behind; zero unless the view tracks it
+	// (Configuration.AdaptiveDepth).
 	FollowerLag() uint64
 }
 
@@ -670,6 +671,7 @@ func (c *Controller) decide(d decision) {
 	}
 	c.Logger.Debugf("Node %d delivered proposal", c.ID)
 	c.removeDeliveredFromPool(d)
+	c.forgetStaleInFlight(d.proposal)
 	// The delivered proposal is no longer in flight; with a single entry in flight this keeps it (see pruneDelivered).
 	c.InFlight.pruneDelivered(proposalSequenceOf(d.proposal))
 	close(d.delivered)
@@ -846,6 +848,7 @@ func (c *Controller) sync() (viewNum uint64, seq uint64, decisions uint64) {
 	}
 
 	if latestDecisionMetadata != nil {
+		c.forgetStaleInFlight(latestDecision.Proposal)
 		c.maybePruneInFlight(latestDecisionMetadata)
 	}
 
@@ -855,6 +858,16 @@ func (c *Controller) sync() (viewNum uint64, seq uint64, decisions uint64) {
 	}
 
 	return newViewNum, newProposalSequence, newDecisionsInView
+}
+
+// forgetStaleInFlight forgets, with a pipeline depth above one, the proposals this node still holds in flight
+// that do not follow the given decided proposal (see InFlightData.forgetStale).
+func (c *Controller) forgetStaleInFlight(decided types.Proposal) {
+	seq := proposalSequenceOf(decided)
+	if dropped := c.InFlight.forgetStale(seq, decided); len(dropped) > 0 {
+		c.Logger.Infof("Node %d forgot %d proposals in flight that do not follow the decision of sequence %d, sequences %d to %d",
+			c.ID, len(dropped), seq, dropped[0], dropped[len(dropped)-1])
+	}
 }
 
 func (c *Controller) maybePruneInFlight(syncResultViewMD *protos.ViewMetadata) {
