@@ -122,7 +122,12 @@ type View struct {
 	// proposal in flight. Set it before Start. With a depth above one the view change can carry proposals for the
 	// sequences right after it too (carriedTail).
 	Carried *types.Proposal
+	// Backlog holds the messages of the sequences above the accepted ones, and those that arrived before this
+	// view started; the view reads a sequence from it when its accepted window reaches it. nil with a depth
+	// of one.
+	Backlog *MessageBacklog
 	// Runtime
+	backlogNext           uint64 // the lowest sequence not read from the backlog yet
 	lastVotedProposalByID map[uint64]*protos.Commit
 	carriedAtStart        *types.Proposal // the carried proposal the view started with, if any
 	// carriedTail are the proposals that the view change carried for the sequences right after Carried's, in order
@@ -504,6 +509,9 @@ func (v *View) processMsg(sender uint64, m *protos.Message) {
 
 	v.Logger.Debugf("%d got message %s from %d with seq %d", v.SelfID, MsgToString(m), sender, msgProposalSeq)
 	if msgProposalSeq < low || msgProposalSeq > low+v.acceptDepth() {
+		if v.waitsInBacklog(msgProposalSeq) {
+			return
+		}
 		v.Logger.Infof("%d got message from %d with sequence %d but our sequence is %d", v.SelfID, sender, msgProposalSeq, v.ProposalSequence)
 		v.discoverIfSyncNeeded(sender, m)
 		return
@@ -568,6 +576,7 @@ func (v *View) run() {
 func (v *View) doPhase() {
 	for !v.Stopped() {
 		low := v.ProposalSequence
+		v.pullBacklog()
 		v.stepWindow()
 		v.tryDeliver()
 		if v.ProposalSequence == low {
@@ -578,6 +587,40 @@ func (v *View) doPhase() {
 
 	v.Phase = v.phaseOfLowest()
 	v.MetricsView.Phase.Set(float64(v.Phase))
+}
+
+// pullBacklog reads from the backlog the messages of the sequences the accepted window reached since the last
+// time: all of the accepted window when the view starts, and then the sequences that enter it as the low
+// watermark advances. A message that arrives for a sequence after it was read is accepted as it arrives.
+func (v *View) pullBacklog() {
+	if v.Backlog == nil {
+		return
+	}
+	low := v.ProposalSequence
+	v.Backlog.Advance(v.Number, low)
+	if v.backlogNext < low {
+		v.backlogNext = low
+	}
+	for ; v.backlogNext <= low+v.acceptDepth(); v.backlogNext++ {
+		for _, msg := range v.Backlog.Messages(v.Number, v.backlogNext) {
+			v.processMsg(msg.sender, msg.Message)
+			if v.Stopped() {
+				return
+			}
+		}
+	}
+}
+
+// waitsInBacklog tells whether a message of the given sequence, above the accepted window, is left to the
+// backlog instead of being taken as a sign that this node must synchronize: the sequence is within what the
+// backlog holds, and the lowest undelivered sequence has its pre-prepare, so the window is able to reach it.
+func (v *View) waitsInBacklog(seq uint64) bool {
+	low := v.ProposalSequence
+	if v.Backlog == nil || seq < low || seq > low+catchUpDepth(v.depth()) {
+		return false
+	}
+	slot := v.slots[low]
+	return slot != nil && (slot.prePrepare != nil || slot.phase != slotEmpty)
 }
 
 // stepWindow steps every sequence in [low, low+W) once, in order, stopping at the first gap.
