@@ -472,10 +472,11 @@ func TestControllerTokensAfterRestore(t *testing.T) {
 	}
 }
 
-// TestInFlightClearedAfterSyncAndViewChange covers rule D1 on the sync path (design-viewchange-multi-inflight.md
-// §3): sync() clears the in-flight data up to the synced sequence and changeView then clears above the new low
-// watermark it is called with, so what remains is at most the entry at the new low. With a depth of one the single
-// entry is never above the low watermark, so nothing changes.
+// TestInFlightClearedAfterSyncAndViewChange covers what a view that starts leaves in flight. A view change
+// decided it: changeView clears above the new low watermark (rule D1, design-viewchange-multi-inflight.md §3).
+// A sync decided nothing: sync() clears up to the synced sequence and, with a depth above one, the rest stays,
+// because this node may have signed the commits of those proposals and owes them to the next view change.
+// With a depth of one the single entry is never above the low watermark, so nothing changes.
 func TestInFlightClearedAfterSyncAndViewChange(t *testing.T) {
 	const p = uint64(10)
 	proposalAt := func(seq uint64) types.Proposal {
@@ -503,25 +504,33 @@ func TestInFlightClearedAfterSyncAndViewChange(t *testing.T) {
 	t.Run("sync caught up with everything in flight: nothing remains", func(t *testing.T) {
 		c := newController(3, p, p+1, p+2)
 		c.maybePruneInFlight(syncedTo(p + 2)) // what sync() does, then it returns the new low p+3
-		c.changeView(0, p+3, 3)
+		c.changeView(0, p+3, 3, false)
 		require.Empty(t, sequences(c.InFlight))
 	})
-	t.Run("sync caught up with the lowest only: the new low stays, the suffix goes", func(t *testing.T) {
+	t.Run("sync caught up with the lowest only: what is above it stays", func(t *testing.T) {
 		c := newController(3, p, p+1, p+2)
 		c.maybePruneInFlight(syncedTo(p))
-		c.changeView(0, p+1, 1)
-		require.Equal(t, []uint64{p + 1}, sequences(c.InFlight), "the entry at the new low is reported again, as before; above it is discarded (D1)")
+		c.changeView(0, p+1, 1, false)
+		require.ElementsMatch(t, []uint64{p + 1, p + 2}, sequences(c.InFlight), "a sync decides nothing about the proposals above the synced sequence")
+		prepared, _ := preparedAt(c.InFlight, p+2)
+		require.True(t, prepared, "the evidence of the commit this node signed is kept")
 	})
 	t.Run("depth one: the single entry is at the low watermark and stays", func(t *testing.T) {
 		c := newController(1, p)
 		c.maybePruneInFlight(syncedTo(p - 1)) // sync brought nothing new
-		c.changeView(0, p, 0)
+		c.changeView(0, p, 0, false)
+		require.Equal(t, []uint64{p}, sequences(c.InFlight))
+	})
+	t.Run("depth one: a sync clears above the new low as it always did", func(t *testing.T) {
+		c := newController(1, p)
+		c.InFlight.StoreProposal(proposalAt(p + 1)) // cannot happen with a depth of one; the code path is the old one
+		c.changeView(0, p, 1, false)
 		require.Equal(t, []uint64{p}, sequences(c.InFlight))
 	})
 	t.Run("a view change decided a prefix: the suffix goes", func(t *testing.T) {
 		c := newController(3, p, p+1, p+2)
 		c.InFlight.pruneDelivered(p) // the view change committed p
-		c.changeView(1, p+1, 0)
+		c.changeView(1, p+1, 0, true)
 		require.Equal(t, []uint64{p + 1}, sequences(c.InFlight))
 	})
 }

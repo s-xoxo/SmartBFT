@@ -1491,6 +1491,16 @@ func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success
 		},
 	}
 
+	if v.depth() > 1 && v.InFlight != nil {
+		// The commit this node is about to send is evidence it owes the next view change, like the commit of a
+		// proposal it prepared itself: the proposal is recorded as prepared, whatever this node held for the
+		// sequence before.
+		v.InFlight.StoreProposalAt(inFlightViewLatestSeq, *v.inFlightView.inFlightProposal)
+		if !v.InFlight.StorePrepares(inFlightViewNum, inFlightViewLatestSeq) {
+			v.Logger.Panicf("Node %d could not record the in flight proposal with sequence %d as prepared", v.SelfID, inFlightViewLatestSeq)
+		}
+	}
+
 	v.Logger.Debugf("Waiting two ticks before starting in-flight view")
 	<-v.Ticker
 	<-v.Ticker
