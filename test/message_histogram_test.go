@@ -21,19 +21,25 @@ import (
 )
 
 // TestMessageHistogramMatchesBaseline checks that, with the default configuration (PipelineDepthMax = 1), the
-// nodes send the same number of consensus messages of every kind as the original SmartBFT (the `baseline`
-// tag) in two scenarios: a single request delivered by four nodes (TestBasic-like) and
-// TestNodeInFlightThenViewChange (a lost commit, a view change, a node that rejoins and syncs, a second view
-// change). Messages are counted on the sender side with the MutateSend hook, per kind, on every node.
+// nodes send the same number of consensus messages of every kind as the original SmartBFT (upstream main at
+// fb0b9446, the commit the fork was last synchronized with) in two scenarios: a single request delivered by
+// four nodes (TestBasic-like) and TestNodeInFlightThenViewChange (a lost commit, a view change, a node that
+// rejoins and syncs, a second view change). Messages are counted on the sender side with the MutateSend hook,
+// per kind, on every node.
 //
-// The golden file testdata/message_histogram_baseline.json was recorded on the `baseline` tag, with this
-// test file copied there unchanged (it uses only harness APIs that exist at that tag):
+// The golden file testdata/message_histogram_baseline.json was recorded on upstream fb0b9446, with this test
+// file copied there unchanged (it uses only harness APIs that exist there):
 //
-//	git worktree add --detach ../wt-baseline baseline
-//	cp test/message_histogram_test.go ../wt-baseline/test/
-//	(cd ../wt-baseline && SMARTBFT_RECORD_HISTOGRAM=5 go test ./test -run TestMessageHistogramMatchesBaseline -count=1)
-//	cp ../wt-baseline/test/testdata/message_histogram_baseline.json test/testdata/
-//	git worktree remove --force ../wt-baseline
+//	git worktree add --detach ../wt-upstream-rec fb0b9446
+//	cp test/message_histogram_test.go ../wt-upstream-rec/test/
+//	(cd ../wt-upstream-rec && SMARTBFT_RECORD_HISTOGRAM=5 go test ./test -run TestMessageHistogramMatchesBaseline -count=1)
+//	(cd ../wt-upstream-rec && SMARTBFT_RECORD_HISTOGRAM=2 go test ./test -count=1) // with the whole suite alongside
+//	cp ../wt-upstream-rec/test/testdata/message_histogram_baseline.json test/testdata/
+//	git worktree remove --force ../wt-upstream-rec
+//
+// The file holds the union of the two recordings (seven runs). Before the synchronization it was recorded on
+// the `baseline` tag (32a628d6). Upstream itself changed the second scenario since then: fb0b9446 sends 48
+// prepares where the tag sent 39.
 //
 // Record mode runs every scenario SMARTBFT_RECORD_HISTOGRAM times and stores the minimum and maximum of every
 // kind. Check mode (the default) runs every scenario once and compares:
@@ -41,7 +47,8 @@ import (
 //     state transfer messages are compared exactly when the recorded runs agreed on their count, and within
 //     the recorded range, widened by rangeSlack, when they did not. The first scenario is exact (one proposal:
 //     3 pre-prepares, 12 prepares, 12 commits). In the second scenario the proposals, prepares, commits,
-//     view-data and new-view messages are exact and the view-change messages (resent on a timer) vary;
+//     view-data and new-view messages are exact; the view-change messages are resent on a timer, and are
+//     compared exactly as long as the recorded runs agree on them (the seven runs on fb0b9446 did);
 //   - state transfer requests and responses are always compared within the recorded range widened by rangeSlack:
 //     a node syncs when a heartbeat or a late commit shows that it is behind, and a request to a node that is cut
 //     off at that moment gets no response, so their counts follow the timing of the scenario (the first scenario
@@ -91,7 +98,7 @@ func TestMessageHistogramMatchesBaseline(t *testing.T) {
 	}
 
 	data, err := os.ReadFile(goldenPath)
-	require.NoError(t, err, "the golden file is missing; record it on the baseline tag as described in the test comment")
+	require.NoError(t, err, "the golden file is missing; record it on the reference commit as described in the test comment")
 	golden := messageHistogramGolden{}
 	require.NoError(t, json.Unmarshal(data, &golden))
 
