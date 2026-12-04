@@ -387,8 +387,11 @@ func TestTunerLatencyGuardShrinksAndRemembersCeiling(t *testing.T) {
 	require.Equal(t, uint64(22), h.c())
 	require.Zero(t, h.guardTrips(api.GuardLatency))
 
-	// Decision 12, one slow round: lFast = 0.3*50 + 0.7*10 = 22ms > 2 * 10ms -> GUARD_DOWN to floor(0.75*22) = 16.
+	// Decision 12, one slow round after which nothing waits: lFast = 0.3*50 + 0.7*10 = 22ms > 2 * 10ms
+	// -> GUARD_DOWN to floor(0.75*22) = 16.
+	h.pool.size = 0
 	h.decide(int(h.c()), 50*time.Millisecond)
+	h.pool.size = 5
 	require.Equal(t, uint64(16), h.c())
 	require.InDelta(t, 1, h.guardTrips(api.GuardLatency), 0)
 	require.InDelta(t, 1, h.adjustments(api.BatchParamCount, api.DirectionDown), 0)
@@ -424,7 +427,7 @@ func TestTunerLatencyGuardNotArmedBeforeWindow(t *testing.T) {
 
 // TestTunerRecoversAfterPermanentLatencyStep: when the round latency steps up for good (e.g. a longer RTT), the
 // sliding-window reference follows the new level within RefWindow decisions, the guard stops firing and C climbs
-// back to the cap instead of staying pinned at the floor.
+// back to the cap as soon as requests wait, instead of staying pinned at the floor.
 func TestTunerRecoversAfterPermanentLatencyStep(t *testing.T) {
 	cfg := TunerConfigFromConfiguration(fastLikeConfig).WithOverrides(TunerConfig{K: 1, RefWindow: 20})
 	h := newTunerHarness(t, cfg)
@@ -435,9 +438,10 @@ func TestTunerRecoversAfterPermanentLatencyStep(t *testing.T) {
 	}
 	require.Equal(t, uint64(10), h.c())
 
-	// The step: every round now takes 50ms.
-	tripsAfter := make([]float64, 0, 200)
-	for range 200 {
+	// The step: every round now takes 50ms, and the leader takes all that arrives.
+	h.pool.size = 0
+	tripsAfter := make([]float64, 0, 100)
+	for range 100 {
 		h.decide(int(h.c()), 50*time.Millisecond)
 		tripsAfter = append(tripsAfter, h.guardTrips(api.GuardLatency))
 	}
@@ -447,7 +451,42 @@ func TestTunerRecoversAfterPermanentLatencyStep(t *testing.T) {
 	for i := cfg.RefWindow + 5; i < len(tripsAfter); i++ {
 		require.InDelta(t, settled, tripsAfter[i], 0, "guard fired again at decision %d after the step", i+1)
 	}
+	require.Less(t, h.c(), cfg.CCap)
+
+	// The demand grows: C climbs back.
+	h.pool.size = 5
+	for range 100 {
+		h.decide(int(h.c()), 50*time.Millisecond)
+	}
+	require.InDelta(t, settled, h.guardTrips(api.GuardLatency), 0)
 	require.Equal(t, cfg.CCap, h.c(), "C recovered to the cap after the step")
+}
+
+// TestTunerLatencyGuardYieldsToBacklog: while requests wait in the pool the latency guard does not fire. A full
+// batch of the cap takes longer to decide than the small batches the tuner starts with, which is what the
+// reference was taken from; reducing the count then orders less per round and leaves the backlog waiting.
+func TestTunerLatencyGuardYieldsToBacklog(t *testing.T) {
+	c := fastLikeConfig
+	c.RequestBatchMaxCount = 40
+	c.RequestPoolSize = 400
+	cfg := TunerConfigFromConfiguration(c).WithOverrides(TunerConfig{RefWindow: 10})
+	h := newTunerHarness(t, cfg)
+	h.pool.size = 100
+
+	// The round latency grows with the batch: 1ms per request.
+	for range 60 {
+		h.decide(int(h.c()), time.Duration(h.c())*time.Millisecond)
+	}
+	require.Zero(t, h.guardTrips(api.GuardLatency))
+	require.Equal(t, cfg.CCap, h.c())
+
+	// The same rounds without a backlog are what the guard is for.
+	h.pool.size = 0
+	for range 10 {
+		h.decide(int(h.c()), 200*time.Millisecond)
+	}
+	require.Positive(t, h.guardTrips(api.GuardLatency))
+	require.Less(t, h.c(), cfg.CCap)
 }
 
 // TestTunerDrainOnOldRequest: a request older than ThetaA * ForwardTimeout switches to (CCap, TMin) at once.
