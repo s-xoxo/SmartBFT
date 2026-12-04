@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/hyperledger/SmartBFT/pkg/api"
@@ -22,8 +21,25 @@ import (
 
 // ViewController controls the view
 type ViewController interface {
-	ViewChanged(newViewNumber uint64, newProposalSequence uint64)
-	AbortView(view uint64)
+	// ViewChanged aborts the current view and starts the given view at the given sequence, with the given carried
+	// proposal for that sequence if it isn't nil. A restart of the current view at the sequence it started at keeps
+	// the carried proposal it started with, and a different carried proposal there is refused.
+	ViewChanged(newViewNumber uint64, newProposalSequence uint64, carried *types.Proposal)
+	// AbortView aborts the given view and waits until it has stopped. It stops
+	// waiting when cancel is closed, so that stopping the view changer does not
+	// hang on a view that waits for a lock held by a reconfiguration.
+	AbortView(view uint64, cancel <-chan struct{})
+	// AbortViewAndHold aborts the given view like AbortView and keeps other
+	// views from starting or writing until ReleaseViewWrite. If carried isn't
+	// nil, it doesn't abort the view, and returns false, when the controller
+	// would refuse to start the view with it.
+	AbortViewAndHold(view uint64, carried *types.Proposal, cancel <-chan struct{}) bool
+	// ReleaseViewWrite lets other views start and write again after a
+	// successful AbortViewAndHold.
+	ReleaseViewWrite()
+	// LeaveView makes sure the given view is never started again. It is called after a successful
+	// AbortViewAndHold, before ReleaseViewWrite, once the node is about to send its view data for the next view.
+	LeaveView(view uint64)
 }
 
 // Pruner prunes revoked requests
@@ -43,27 +59,6 @@ type change struct {
 	stopView bool
 }
 
-// inFlightAttempt is one run of the in-flight proposal view, so that the view's
-// completion is signaled to the waiter of that run only.
-type inFlightAttempt struct {
-	decideCh chan struct{}
-	syncCh   chan struct{}
-	viewRef  *View
-}
-
-type inFlightAttemptCallbacks struct {
-	vc      *ViewChanger
-	attempt *inFlightAttempt
-}
-
-func (c *inFlightAttemptCallbacks) Decide(proposal types.Proposal, signatures []types.Signature, requests []types.RequestInfo) {
-	c.vc.decideInFlight(c.attempt, proposal, signatures, requests)
-}
-
-func (c *inFlightAttemptCallbacks) Sync() {
-	c.vc.syncInFlight(c.attempt)
-}
-
 // ViewChanger is responsible for running the view change protocol.
 type ViewChanger struct {
 	// Configuration
@@ -72,7 +67,6 @@ type ViewChanger struct {
 	N                  uint64
 	f                  int
 	quorum             int
-	SpeedUpViewChange  bool
 	LeaderRotation     bool
 	DecisionsPerLeader uint64
 
@@ -94,11 +88,6 @@ type ViewChanger struct {
 	RequestsTimer RequestsTimer
 	Pruner        Pruner
 
-	// for the in flight proposal view
-	ViewSequences    *atomic.Value
-	inFlightView     *View
-	inFlightViewLock sync.RWMutex
-
 	Ticker              <-chan time.Time
 	lastTick            time.Time
 	ResendTimeout       time.Duration
@@ -108,12 +97,14 @@ type ViewChanger struct {
 	checkTimeout        bool
 	backOffFactor       uint64
 	syncedForNewView    bool
-	acceptedNewView     bool // whether a new view message was already accepted for currView
+	acceptedNewView     bool // whether the node already acted on a new view message for currView
 
 	// Runtime
-	MetricsViewChange         *api.MetricsViewChange
-	MetricsBlacklist          *api.MetricsBlacklist
-	MetricsView               *api.MetricsView
+	MetricsViewChange *api.MetricsViewChange
+	// Restore, when it holds a token, makes the view changer restore a view change once it starts.
+	// Consensus sets it when the write ahead log ends with a view change record for a view that is not older
+	// than the view the node starts in: the node may have sent its view data for the next view before it stopped,
+	// so it moves to that view again and sends its view data, instead of acting in the view it starts in.
 	Restore                   chan struct{}
 	InMsqQSize                int
 	incMsgs                   chan *incMsg
@@ -134,7 +125,10 @@ type ViewChanger struct {
 	ControllerStartedWG sync.WaitGroup
 }
 
-// Start the view changer
+// Start starts the view changer in the given view. The node already entered that view: it either is still in it,
+// or it left it for the next view, and then Restore moves it to the next view again. So the view changer acts on
+// no new view message for the start view, from before it processes any message. A restored view change moves to
+// the next view, and waits for a new view message for it.
 func (v *ViewChanger) Start(startViewNumber uint64) {
 	v.incMsgs = make(chan *incMsg, v.InMsqQSize)
 	v.startChangeChan = make(chan *change, 2)
@@ -161,6 +155,7 @@ func (v *ViewChanger) Start(startViewNumber uint64) {
 	v.MetricsViewChange.CurrentView.Set(float64(v.currView))
 	v.MetricsViewChange.RealView.Set(float64(v.realView))
 	v.MetricsViewChange.NextView.Set(float64(v.nextView))
+	v.acceptedNewView = true
 
 	v.lastTick = time.Now()
 	v.lastResend = v.lastTick
@@ -336,7 +331,7 @@ func (v *ViewChanger) processMsg(sender uint64, m *protos.Message) {
 			return
 		}
 		if v.acceptedNewView {
-			v.Logger.Debugf("Node %d got newView message %v from %d, but it is already in view %d, ignoring it", v.SelfID, MsgToString(m), sender, v.currView)
+			v.Logger.Debugf("Node %d got newView message %v from %d, but it already acted on a new view message for view %d, ignoring it", v.SelfID, MsgToString(m), sender, v.currView)
 			return
 		}
 		v.processNewViewMsg(nv)
@@ -419,25 +414,44 @@ func (v *ViewChanger) startViewChange(change *change) {
 	v.Comm.BroadcastConsensus(msg)
 	v.Logger.Debugf("Node %d started view change, last view is %d", v.SelfID, v.currView)
 	if change.stopView {
-		v.Controller.AbortView(v.currView) // abort the current view when joining view change
+		v.Controller.AbortView(v.currView, v.stopChan) // abort the current view when joining view change
 	}
 	v.startViewChangeTime = v.lastTick
 	v.checkTimeout = true
 }
 
 func (v *ViewChanger) processViewChangeMsg(restore bool) {
-	if ((uint64(len(v.viewChangeMsgs.voted)) == uint64(v.f+1)) && v.SpeedUpViewChange) || restore { // join view change
+	// Join the view change once f+1 nodes want it, since at least one of them is correct. Waiting for
+	// a quorum instead can leave a correct node behind in a view that the other correct nodes have left.
+	// Joining again only makes sure the timeout is checked, and it makes sure the node broadcast its own
+	// view change message and aborted the view before it sends its view data below.
+	if len(v.viewChangeMsgs.voted) >= v.f+1 || restore {
 		v.Logger.Debugf("Node %d is joining view change, last view is %d", v.SelfID, v.currView)
 		v.startViewChange(&change{v.currView, true})
 	}
 	if (len(v.viewChangeMsgs.voted) < v.quorum-1) && !restore {
 		return
 	}
-	// send view data
-	if !v.SpeedUpViewChange {
-		v.Logger.Debugf("Node %d is joining view change, last view is %d", v.SelfID, v.currView)
-		v.startViewChange(&change{v.currView, true})
+	// Stop the current view before writing the view change record. The view may still
+	// append a commit after that record, which would leave the commit without its
+	// pre-prepare in the WAL. AbortViewAndHold waits for the view to stop, keeps the
+	// sync path from restarting it, and keeps other views from writing until
+	// ReleaseViewWrite below. If the controller has already moved to a newer view,
+	// this view change is stale.
+	aborted := v.Controller.AbortViewAndHold(v.currView, nil, v.stopChan)
+	if !aborted {
+		if !restore {
+			return
+		}
+
+		// A restore can race with syncOnStart, which advances the controller to a
+		// newer view and informs the view changer through informChan. The restore
+		// was already started by the code above, so it must still send its view
+		// data instead of silently leaving the view change half done. The pending
+		// informChan entry will move the view changer to the newer view next.
+		v.Logger.Debugf("Node %d is restoring view change %d while the controller is already in a newer view", v.SelfID, v.currView)
 	}
+
 	if !restore {
 		msgToSave := &protos.SavedMessage{
 			Content: &protos.SavedMessage_ViewChange{
@@ -446,11 +460,18 @@ func (v *ViewChanger) processViewChangeMsg(restore bool) {
 				},
 			},
 		}
+		// A view change record is not a truncation point: the proposal in
+		// flight, if there is one, travels in the view data message and must
+		// stay recoverable.
 		if err := v.State.Save(msgToSave, false); err != nil {
 			v.Logger.Panicf("Failed to save message to state, error: %v", err)
 		}
 	}
-	v.Controller.AbortView(v.currView) // before preparing the view data message abort the current view
+	if aborted {
+		// The view data below commits the node to the next view, so the current view must never run again.
+		v.Controller.LeaveView(v.currView)
+		v.Controller.ReleaseViewWrite()
+	}
 	v.currView = v.nextView
 	v.MetricsViewChange.CurrentView.Set(float64(v.currView))
 	v.viewChangeMsgs.clear(v.N)
@@ -1315,51 +1336,82 @@ func (v *ViewChanger) processNewViewMsg(msg *protos.NewView) {
 		return
 	}
 
-	// The prefix is committed in order; every proposal must follow this node's checkpoint when its turn comes.
-	// A proposal the checkpoint already passed (delivered meanwhile, by a sync or by the previous attempt) is
-	// skipped; a gap means a sync moved the checkpoint past the prefix, and the view change is retried.
-	for i, inFlightProposal := range prefix {
-		mySequence, _ := v.extractCurrentSequence()
-		seq := proposalSequenceOf(types.Proposal{Metadata: inFlightProposal.GetMetadata()})
-		if seq <= mySequence {
-			v.Logger.Debugf("Node %d already delivered sequence %d, skipping it in the prefix", v.SelfID, seq)
-			continue
-		}
-		if seq != mySequence+1 {
-			v.Logger.Warnf("Node %d is at sequence %d but the next proposal of the prefix has sequence %d, not changing the view", v.SelfID, mySequence, seq)
-			return
-		}
-		if !v.commitInFlightProposal(inFlightProposal) {
-			v.Logger.Warnf("Node %d was unable to commit the in flight proposal, not changing the view (proposal %d of %d of the prefix)", v.SelfID, i+1, len(prefix))
-			return
-		}
+	// From here the node acts on this new view message, so it must not act on another one for this view, even if it
+	// can't carry the in flight proposal. A view change timeout moves it to the next view instead.
+	v.acceptedNewView = true
+
+	// With a pipeline depth above one the view data can decide on several in flight proposals, at consecutive
+	// sequences. The new view carries them all; the controller is told of the first, as with a single one, and
+	// the view gets the rest from the in flight data.
+	carriedPrefix, ok := v.inFlightToCarry(prefix)
+	if !ok {
+		v.Logger.Warnf("Node %d decided another proposal at the sequence of the in flight proposal, not changing the view", v.SelfID)
+		return
+	}
+	carried := firstCarried(carriedPrefix)
+
+	// The record of the new view replaces the state of the current view, so the view
+	// has to be stopped first. Otherwise it can still append a commit after that
+	// record and leave a sequence that recovery rejects. AbortViewAndHold waits for
+	// the view to stop, keeps the sync path from restarting it, and keeps other views
+	// from writing until ReleaseViewWrite below. If the controller has already moved
+	// to a newer view, this new view message is stale. If the controller would refuse
+	// the carried proposal, since a sync started the view at that sequence without it,
+	// or moved it past that sequence, the view keeps running, and the view change ends
+	// when the view changer handles the view that sync informed it of.
+	if !v.Controller.AbortViewAndHold(v.currView, carried, v.stopChan) {
+		v.Logger.Infof("Node %d doesn't change to view %d, since the controller is in a later view, or refuses the carried proposal", v.SelfID, v.currView)
+		return
 	}
 
+	// The node may have decided the in flight proposal, or past it, since it was checked: it then carries it only to vote
+	// for it, or not at all, and if it decided another proposal there, it doesn't change the view.
+	if carried != nil {
+		if carriedPrefix, ok = v.inFlightToCarry(prefix); !ok {
+			v.Controller.ReleaseViewWrite()
+			v.Logger.Warnf("Node %d decided another proposal at the sequence of the in flight proposal, not changing the view", v.SelfID)
+			return
+		}
+		carried = firstCarried(carriedPrefix)
+	}
 	mySequence, _ := v.extractCurrentSequence()
 
-	newViewToSave := &protos.SavedMessage{
-		Content: &protos.SavedMessage_NewView{
-			NewView: &protos.ViewMetadata{
-				ViewId:         v.currView,
-				LatestSequence: mySequence,
+	// A node that carries the in flight proposal writes no new view record: the pre-prepare that the new view saves for
+	// the carried proposal is the record of the new view. Until it is saved, the view change record is the last one,
+	// so a restart doesn't run the new view, in which the node sent nothing yet.
+	if carried == nil {
+		newViewToSave := &protos.SavedMessage{
+			Content: &protos.SavedMessage_NewView{
+				NewView: &protos.ViewMetadata{
+					ViewId:         v.currView,
+					LatestSequence: mySequence,
+				},
 			},
-		},
+		}
+		// A new view record is not a truncation point: the in-flight proposal, if
+		// there is one, must stay recoverable.
+		if err = v.State.Save(newViewToSave, false); err != nil {
+			v.Logger.Panicf("Failed to save message to state, error: %v", err)
+		}
 	}
-	if err = v.State.Save(newViewToSave, false); err != nil {
-		v.Logger.Panicf("Failed to save message to state, error: %v", err)
-	}
+	v.Controller.ReleaseViewWrite()
 
-	select { // if there was a delivery or sync with a reconfig when committing the in-flight proposal we should stop
+	select { // a sync that brings a reconfiguration may have closed the view changer
 	case <-v.stopChan:
 		return
 	default:
 	}
 
-	v.acceptedNewView = true
 	v.realView = v.currView
 	v.MetricsViewChange.RealView.Set(float64(v.realView))
 	v.nvs.clear()
-	v.Controller.ViewChanged(v.currView, mySequence+1)
+	nextSequence := mySequence + 1
+	if seq, ok := carriedSequence(carried); ok {
+		nextSequence = seq // the node may have decided it, and then votes for it there again
+	}
+	// The proposals carried after the first one, if any, reach the view through the in flight data.
+	v.InFlight.setCarried(v.currView, carriedPrefix)
+	v.Controller.ViewChanged(v.currView, nextSequence, carried)
 
 	v.RequestsTimer.RestartTimers()
 	v.checkTimeout = false
@@ -1383,205 +1435,67 @@ func (v *ViewChanger) deliverDecision(proposal types.Proposal, signatures []type
 	v.Pruner.MaybePruneRevokedRequests()
 }
 
-func (v *ViewChanger) commitInFlightProposal(proposal *protos.Proposal) (success bool) {
+// inFlightToCarry returns the in flight proposals that the new view carries, out of the ones that the view data decided
+// on, which are at consecutive sequences: those from the node's last decision on. A node that already decided the first
+// of them carries it too, so that it votes for it in the new view, where the others may need its vote, but it doesn't
+// deliver it again. It returns nil and true if the node decided past them all, so there is nothing to carry, and nil and
+// false if the node decided another proposal at the sequence of one of them, so it doesn't change the view.
+func (v *ViewChanger) inFlightToCarry(prefix []*protos.Proposal) (carried []types.Proposal, ok bool) {
 	myLastDecision, _ := v.Checkpoint.Get()
-	if proposal == nil {
-		v.Logger.Panicf("The in flight proposal is nil")
-		return
-	}
-	proposalMD := &protos.ViewMetadata{}
-	if err := proto.Unmarshal(proposal.GetMetadata(), proposalMD); err != nil {
-		v.Logger.Panicf("Node %d is unable to unmarshal the in flight proposal metadata, err: %v", v.SelfID, err)
-	}
-
-	if myLastDecision.Metadata != nil { // if metadata is nil then I am at genesis proposal and I should commit the in flight proposal anyway
-		lastDecisionMD := &protos.ViewMetadata{}
-		if err := proto.Unmarshal(myLastDecision.GetMetadata(), lastDecisionMD); err != nil {
-			v.Logger.Panicf("Node %d is unable to unmarshal its own last decision metadata from checkpoint, err: %v", v.SelfID, err)
+	for i, proposal := range prefix {
+		if proposal == nil {
+			v.Logger.Panicf("The in flight proposal is nil")
 		}
-		if lastDecisionMD.GetLatestSequence() == proposalMD.GetLatestSequence() {
-			v.Logger.Debugf("Node %d already decided on sequence %d and so it will not commit the in flight proposal with the same sequence", v.SelfID, lastDecisionMD.GetLatestSequence())
-			v.Logger.Debugf("Node %d is comparing its last decision with the in flight proposal with the same sequence %d", v.SelfID, lastDecisionMD.GetLatestSequence())
-			if !proto.Equal(myLastDecision, proposal) {
-				v.Logger.Warnf("Node %d compared its last decision with the in flight proposal, which has the same sequence, but they are not equal", v.SelfID)
-				return false
+		proposalMD := &protos.ViewMetadata{}
+		if err := proto.Unmarshal(proposal.GetMetadata(), proposalMD); err != nil {
+			v.Logger.Panicf("Node %d is unable to unmarshal the in flight proposal metadata, err: %v", v.SelfID, err)
+		}
+
+		if myLastDecision.Metadata != nil { // if metadata is nil then I am at genesis proposal and I should carry the in flight proposal anyway
+			lastDecisionMD := &protos.ViewMetadata{}
+			if err := proto.Unmarshal(myLastDecision.GetMetadata(), lastDecisionMD); err != nil {
+				v.Logger.Panicf("Node %d is unable to unmarshal its own last decision metadata from checkpoint, err: %v", v.SelfID, err)
 			}
-			return true // I already decided on the in flight proposal
-		}
-		if lastDecisionMD.GetLatestSequence() > proposalMD.GetLatestSequence() {
-			// A sync moved the checkpoint past the proposal while the prefix was being committed.
-			v.Logger.Debugf("Node %d already decided on sequence %d, above the in flight proposal with sequence %d, so it will not commit it", v.SelfID, lastDecisionMD.GetLatestSequence(), proposalMD.GetLatestSequence())
-			return true
-		}
-		if lastDecisionMD.GetLatestSequence() != proposalMD.GetLatestSequence()-1 {
-			v.Logger.Panicf("Node %d got an in flight proposal with sequence %d while its last decision was on sequence %d", v.SelfID, proposalMD.GetLatestSequence(), lastDecisionMD.GetLatestSequence())
-		}
-	}
-
-	v.Logger.Debugf("Node %d is creating a view %d for the in flight proposal", v.SelfID, proposalMD.GetViewId())
-
-	inFlightViewNum := proposalMD.GetViewId()
-	inFlightViewLatestSeq := proposalMD.GetLatestSequence()
-
-	v.inFlightViewLock.Lock()
-	attempt := &inFlightAttempt{
-		decideCh: make(chan struct{}, 1),
-		syncCh:   make(chan struct{}, 1),
-	}
-	callbacks := &inFlightAttemptCallbacks{
-		vc:      v,
-		attempt: attempt,
-	}
-	inFlightView := &View{
-		RetrieveCheckpoint: v.Checkpoint.Get,
-		DecisionsPerLeader: v.DecisionsPerLeader,
-		SelfID:             v.SelfID,
-		N:                  v.N,
-		NodesList:          v.NodesList,
-		Number:             inFlightViewNum,
-		LeaderID:           v.SelfID, // so that no byzantine leader will cause a complain
-		Quorum:             v.quorum,
-		Decider:            callbacks,
-		FailureDetector:    v,
-		Sync:               callbacks,
-		Logger:             v.Logger,
-		Comm:               v.Comm,
-		Verifier:           v.Verifier,
-		Signer:             v.Signer,
-		ProposalSequence:   inFlightViewLatestSeq,
-		State:              v.State,
-		InMsgQSize:         v.InMsqQSize,
-		ViewSequences:      v.ViewSequences,
-		Phase:              PREPARED,
-		MetricsBlacklist:   v.MetricsBlacklist,
-		MetricsView:        v.MetricsView,
-		// The commits of the sequences above this one, which the nodes ahead send while the prefix is being
-		// committed, are accepted into their slots instead of being taken for a sign that this node is behind.
-		PipelineDepth: v.PipelineDepth,
-	}
-	attempt.viewRef = inFlightView
-	inFlightView.MetricsView.ViewNumber.Set(float64(inFlightView.Number))
-	inFlightView.MetricsView.LeaderID.Set(float64(inFlightView.LeaderID))
-	inFlightView.MetricsView.ProposalSequence.Set(float64(inFlightView.ProposalSequence))
-	inFlightView.MetricsView.DecisionsInView.Set(float64(inFlightView.DecisionsInView))
-	inFlightView.MetricsView.Phase.Set(float64(inFlightView.Phase))
-
-	v.inFlightView = inFlightView
-	v.inFlightView.inFlightProposal = &types.Proposal{
-		VerificationSequence: int64(proposal.GetVerificationSequence()),
-		Metadata:             proposal.GetMetadata(),
-		Payload:              proposal.GetPayload(),
-		Header:               proposal.GetHeader(),
-	}
-	// so that once the in flight proposal is decided its requests are removed from the pool
-	v.inFlightView.inFlightRequests = v.Verifier.RequestsFromProposal(*v.inFlightView.inFlightProposal)
-	v.inFlightView.myProposalSig = v.Signer.SignProposal(*v.inFlightView.inFlightProposal, nil)
-	v.inFlightView.lastBroadcastSent = &protos.Message{
-		Content: &protos.Message_Commit{
-			Commit: &protos.Commit{
-				View:   v.inFlightView.Number,
-				Digest: v.inFlightView.inFlightProposal.Digest(),
-				Seq:    v.inFlightView.ProposalSequence,
-				Signature: &protos.Signature{
-					Signer: v.inFlightView.myProposalSig.ID,
-					Value:  v.inFlightView.myProposalSig.Value,
-					Msg:    v.inFlightView.myProposalSig.Msg,
-				},
-			},
-		},
-	}
-
-	v.Logger.Debugf("Waiting two ticks before starting in-flight view")
-	<-v.Ticker
-	<-v.Ticker
-
-	inFlightView.recordPrePrepareBegin(inFlightView.ProposalSequence) // the latency of processing the in flight proposal is measured from here
-	inFlightView.Start()
-	defer func() {
-		inFlightView.Abort()
-		v.inFlightViewLock.Lock()
-		if v.inFlightView == inFlightView {
-			v.inFlightView = nil
-		}
-		v.inFlightViewLock.Unlock()
-	}()
-
-	v.inFlightViewLock.Unlock()
-
-	v.Logger.Debugf("Node %d started a view %d for the in flight proposal", v.SelfID, inFlightViewNum)
-
-	// wait for view to finish or time out
-	for {
-		select {
-		case <-attempt.decideCh:
-			v.Logger.Infof("In-flight view %d with latest sequence %d has committed a decision", inFlightViewNum, inFlightViewLatestSeq)
-			return true
-		case <-attempt.syncCh:
-			v.Logger.Infof("In-flight view %d with latest sequence %d has asked to sync", inFlightViewNum, inFlightViewLatestSeq)
-			return false
-		case now := <-v.Ticker:
-			v.lastTick = now
-			if v.checkIfTimeout(now) {
-				v.Logger.Infof("Timeout expired waiting on In-flight %d with latest sequence view to commit %d", inFlightViewNum, inFlightViewLatestSeq)
-				return false
+			if lastDecisionMD.GetLatestSequence() == proposalMD.GetLatestSequence() {
+				if !proto.Equal(myLastDecision, proposal) {
+					v.Logger.Warnf("Node %d compared its last decision with the in flight proposal, which has the same sequence, but they are not equal", v.SelfID)
+					return nil, false
+				}
+				v.Logger.Debugf("Node %d already decided the in flight proposal at sequence %d, and carries it to vote for it", v.SelfID, lastDecisionMD.GetLatestSequence())
+				return proposalsFromProto(prefix[i:]), true
 			}
-		case <-v.stopChan:
-			v.Logger.Infof("View changer was instructed to stop")
-			return false
+			if lastDecisionMD.GetLatestSequence() > proposalMD.GetLatestSequence() {
+				// for example, a sync delivered it and later ones, while the node waited for its view to stop
+				v.Logger.Debugf("Node %d already decided past sequence %d, so it doesn't carry the in flight proposal", v.SelfID, proposalMD.GetLatestSequence())
+				continue
+			}
+			if lastDecisionMD.GetLatestSequence() != proposalMD.GetLatestSequence()-1 {
+				v.Logger.Panicf("Node %d got an in flight proposal with sequence %d while its last decision was on sequence %d", v.SelfID, proposalMD.GetLatestSequence(), lastDecisionMD.GetLatestSequence())
+			}
 		}
+
+		return proposalsFromProto(prefix[i:]), true
 	}
+
+	return nil, true
 }
 
-// decideInFlight delivers the decision of the in-flight proposal view to the application
-// and informs the waiter of the given attempt after delivery.
-func (v *ViewChanger) decideInFlight(attempt *inFlightAttempt, proposal types.Proposal, signatures []types.Signature, requests []types.RequestInfo) {
-	attempt.viewRef.stop()
-	v.Logger.Debugf("Delivering to app from Decide the last decision proposal")
-	reconfig := v.Application.Deliver(proposal, signatures)
-	if reconfig.InLatestDecision {
-		v.close()
+// proposalsFromProto returns the proposals in the given messages, in the same order.
+func proposalsFromProto(props []*protos.Proposal) []types.Proposal {
+	proposals := make([]types.Proposal, 0, len(props))
+	for _, prop := range props {
+		proposals = append(proposals, proposalFromProto(prop))
 	}
-	v.Logger.Debugf("Delivering end to app from Decide the last decision proposal")
-
-	for _, reqInfo := range requests {
-		if err := v.RequestsTimer.RemoveRequest(reqInfo); err != nil {
-			v.Logger.Warnf("Error during remove of request %s from the pool, err: %v", reqInfo, err)
-		}
-	}
-	v.Pruner.MaybePruneRevokedRequests()
-
-	// The waiter may have already left (timed out or stopped), so never block on it.
-	select {
-	case attempt.decideCh <- struct{}{}:
-	default:
-	}
+	return proposals
 }
 
-// Complain is called by the view of the in flight proposal, which then stops, and so it is only logged
-func (v *ViewChanger) Complain(viewNum uint64, stopView bool) {
-	v.Logger.Warnf("Node %d has complained while in the view for the in flight proposal", v.SelfID)
-}
-
-// syncInFlight calls the synchronizer and informs the waiter of the given attempt of the sync.
-func (v *ViewChanger) syncInFlight(attempt *inFlightAttempt) {
-	// the in flight proposal view asked to sync
-	v.Logger.Debugf("Node %d is calling sync because the in flight proposal view has asked to sync", v.SelfID)
-	v.Synchronizer.Sync()
-	// The waiter may have already left (timed out or stopped), so never block on it.
-	select {
-	case attempt.syncCh <- struct{}{}:
-	default:
+// firstCarried returns the first of the proposals that a new view carries, the one at the sequence the view starts at,
+// or nil if it carries none.
+func firstCarried(carried []types.Proposal) *types.Proposal {
+	if len(carried) == 0 {
+		return nil
 	}
-}
-
-// HandleViewMessage passes a message to the in flight proposal view if applicable
-func (v *ViewChanger) HandleViewMessage(sender uint64, m *protos.Message) {
-	v.inFlightViewLock.RLock()
-	defer v.inFlightViewLock.RUnlock()
-	if view := v.inFlightView; view != nil {
-		v.Logger.Debugf("Node %d is passing a message to the in flight view", v.SelfID)
-		view.HandleMessage(sender, m)
-	}
+	return &carried[0]
 }
 
 func (v *ViewChanger) blacklist() []uint64 {

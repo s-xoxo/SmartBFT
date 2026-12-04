@@ -65,6 +65,8 @@ func (v *fakeView) FollowerLag() uint64 { return v.lag }
 
 func (v *fakeView) Abort() { v.stop() }
 
+func (v *fakeView) AbortWithCancel(<-chan struct{}) { v.stop() }
+
 func (v *fakeView) stop() { v.stopOnce.Do(func() { close(v.abortChan) }) }
 
 func (v *fakeView) Stopped() bool {
@@ -104,7 +106,7 @@ type fakeProposerBuilder struct {
 	built           []*fakeView
 }
 
-func (b *fakeProposerBuilder) NewProposer(leader, _, _, _ uint64, _ int) (Proposer, Phase) {
+func (b *fakeProposerBuilder) NewProposer(leader, _, _, _ uint64, _ int, carried *types.Proposal) (Proposer, Phase, *types.Proposal) {
 	view := newFakeView(leader)
 	view.restored = b.restored
 	view.barrierRestored = b.barrierRestored
@@ -112,7 +114,7 @@ func (b *fakeProposerBuilder) NewProposer(leader, _, _, _ uint64, _ int) (Propos
 		view.restored = 1
 	}
 	b.built = append(b.built, view)
-	return view, b.phase
+	return view, b.phase, carried
 }
 
 // fakePool counts reservations.
@@ -241,7 +243,7 @@ func TestControllerTokenSemaphore(t *testing.T) {
 			c, pool := newWindowController(1, depth, builder) // node 1 leads view 0
 			c.currViewNumber = 0
 
-			c.startView(1)
+			c.startView(1, nil)
 			require.Len(t, c.leaderToken, int(depth), "a view with nothing in flight issues W tokens")
 			require.Equal(t, 1, pool.unreservedAt, "a view that starts releases the reservations of the previous one")
 			for range depth {
@@ -250,11 +252,11 @@ func TestControllerTokenSemaphore(t *testing.T) {
 
 			// A restored proposal takes one slot of the pipeline.
 			builder.phase = PREPARED
-			c.startView(1)
+			c.startView(1, nil)
 			require.Len(t, c.leaderToken, int(depth-1))
 			c.drainLeaderTokens()
 			builder.phase = PROPOSED
-			c.startView(1)
+			c.startView(1, nil)
 			require.Len(t, c.leaderToken, int(depth-1))
 
 			// A decision in the current view returns one token, up to the depth.
@@ -264,7 +266,7 @@ func TestControllerTokenSemaphore(t *testing.T) {
 			require.Len(t, c.leaderToken, int(depth), "the channel never holds more than W tokens")
 
 			// Aborting the view drains the tokens; so does stopping.
-			require.True(t, c.abortView(0))
+			require.True(t, c.abortView(0, nil))
 			require.Empty(t, c.leaderToken)
 			require.True(t, c.currView.Stopped())
 			c.acquireLeaderTokens(c.currView, depth)
@@ -273,7 +275,7 @@ func TestControllerTokenSemaphore(t *testing.T) {
 
 			// A follower issues nothing.
 			follower, _ := newWindowController(2, depth, &fakeProposerBuilder{phase: COMMITTED})
-			follower.startView(1)
+			follower.startView(1, nil)
 			require.Empty(t, follower.leaderToken)
 		})
 	}
@@ -289,7 +291,7 @@ func TestControllerDecideRotationNoDoubleToken(t *testing.T) {
 	c.LeaderRotation = true
 	c.DecisionsPerLeader = 1
 	c.currViewNumber = 0
-	c.startView(1)
+	c.startView(1, nil)
 	require.Empty(t, c.leaderToken, "node 2 does not lead yet")
 	before := c.currView
 
@@ -465,7 +467,7 @@ func TestControllerTokensAfterRestore(t *testing.T) {
 			builder := &fakeProposerBuilder{phase: PREPARED, restored: tc.restored}
 			c, _ := newWindowController(1, tc.depth, builder)
 			c.currViewNumber = 0
-			c.startView(1)
+			c.startView(1, nil)
 			require.Len(t, c.leaderToken, int(tc.tokens))
 			c.drainLeaderTokens()
 		})
@@ -492,7 +494,7 @@ func TestInFlightClearedAfterSyncAndViewChange(t *testing.T) {
 	newController := func(depth uint64, inFlight ...uint64) *Controller {
 		c, _ := newWindowController(2, depth, &fakeProposerBuilder{phase: COMMITTED}) // node 2 follows node 1
 		c.currViewNumber = 0
-		c.startView(p)
+		c.startView(p, nil)
 		for _, seq := range inFlight {
 			c.InFlight.StoreProposal(proposalAt(seq))
 			c.InFlight.StorePrepares(0, seq)
@@ -503,25 +505,25 @@ func TestInFlightClearedAfterSyncAndViewChange(t *testing.T) {
 	t.Run("sync caught up with everything in flight: nothing remains", func(t *testing.T) {
 		c := newController(3, p, p+1, p+2)
 		c.maybePruneInFlight(syncedTo(p + 2)) // what sync() does, then it returns the new low p+3
-		c.changeView(0, p+3, 3)
+		c.changeView(0, p+3, 3, nil)
 		require.Empty(t, sequences(c.InFlight))
 	})
 	t.Run("sync caught up with the lowest only: the new low stays, the suffix goes", func(t *testing.T) {
 		c := newController(3, p, p+1, p+2)
 		c.maybePruneInFlight(syncedTo(p))
-		c.changeView(0, p+1, 1)
+		c.changeView(0, p+1, 1, nil)
 		require.Equal(t, []uint64{p + 1}, sequences(c.InFlight), "the entry at the new low is reported again, as before; above it is discarded (D1)")
 	})
 	t.Run("depth one: the single entry is at the low watermark and stays", func(t *testing.T) {
 		c := newController(1, p)
 		c.maybePruneInFlight(syncedTo(p - 1)) // sync brought nothing new
-		c.changeView(0, p, 0)
+		c.changeView(0, p, 0, nil)
 		require.Equal(t, []uint64{p}, sequences(c.InFlight))
 	})
 	t.Run("a view change decided a prefix: the suffix goes", func(t *testing.T) {
 		c := newController(3, p, p+1, p+2)
 		c.InFlight.pruneDelivered(p) // the view change committed p
-		c.changeView(1, p+1, 0)
+		c.changeView(1, p+1, 0, nil)
 		require.Equal(t, []uint64{p + 1}, sequences(c.InFlight))
 	})
 }

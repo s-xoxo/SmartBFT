@@ -549,7 +549,7 @@ func TestViewInOrderDeliver(t *testing.T) {
 		require.Len(t, decision.signatures, windowQuorum)
 		require.Equal(t, windowRequests, decision.requests)
 	}
-	require.Equal(t, ViewSequence{ViewActive: true, ProposalSeq: low + 2}, viewSequenceOf(v))
+	require.Equal(t, ViewSequence{ViewActive: true, ViewNum: v.Number, ProposalSeq: low + 2, DecisionsInView: windowDecisionsFor(low + 2)}, viewSequenceOf(v))
 	require.Equal(t, 1, f.logs.count(fmt.Sprintf("Sequence: %d-->%d", low, low+1)))
 	require.Equal(t, 1, f.logs.count(fmt.Sprintf("Sequence: %d-->%d", low+1, low+2)))
 	require.InDelta(t, 0.0, f.metrics.gauge("view_in_flight_proposals"), 0)

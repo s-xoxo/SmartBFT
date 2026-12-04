@@ -142,7 +142,7 @@ func TestControllerWithholdsTokensWhileFollowerLags(t *testing.T) {
 	c, _ := newWindowController(1, depth, builder)
 	c.DepthGovernor = NewDepthGovernor(depth)
 	c.currViewNumber = 0
-	c.startView(1)
+	c.startView(1, nil)
 	view := builder.built[0]
 
 	inFlight := 0
@@ -214,8 +214,8 @@ func TestControllerWithholdsTokensWhileFollowerLags(t *testing.T) {
 	view.lag = depth
 	decide()
 	require.Equal(t, uint64(1), c.withheldTokens)
-	require.True(t, c.abortView(0))
-	c.startView(1)
+	require.True(t, c.abortView(0, nil))
+	c.startView(1, nil)
 	require.Len(t, c.leaderToken, depth)
 	require.Zero(t, c.withheldTokens)
 	require.Equal(t, uint64(depth), c.DepthGovernor.Depth())
@@ -227,7 +227,7 @@ func TestControllerWithoutDepthGovernor(t *testing.T) {
 	builder := &fakeProposerBuilder{phase: COMMITTED}
 	c, _ := newWindowController(1, depth, builder)
 	c.currViewNumber = 0
-	c.startView(1)
+	c.startView(1, nil)
 	view := builder.built[0]
 	view.lag = 3 * depth
 

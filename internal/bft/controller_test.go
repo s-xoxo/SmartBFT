@@ -7,6 +7,7 @@ package bft_test
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -71,10 +73,10 @@ func TestControllerBasic(t *testing.T) {
 
 	leaderMon.On("ProcessMsg", uint64(2), heartbeat)
 	controller.ProcessMessages(2, heartbeat)
-	controller.ViewChanged(2, 1)
-	controller.ViewChanged(3, 2)
-	controller.AbortView(3)
-	controller.AbortView(3)
+	controller.ViewChanged(2, 1, nil)
+	controller.ViewChanged(3, 2, nil)
+	controller.AbortView(3, nil)
+	controller.AbortView(3, nil)
 	controller.Stop()
 	controller.Stop()
 }
@@ -550,7 +552,7 @@ func TestViewChanged(t *testing.T) {
 	commWG.Wait()
 
 	commWG.Add(6) // propose
-	controller.ViewChanged(2, 0)
+	controller.ViewChanged(2, 0, nil)
 	commWG.Wait()
 	batcher.AssertNumberOfCalls(t, "NextBatch", 1)
 	assembler.AssertNumberOfCalls(t, "AssembleProposal", 1)
@@ -873,10 +875,10 @@ func createView(c *bft.Controller, leader, proposalSequence, viewNum, decisionsI
 func configureProposerBuilder(controller *bft.Controller) *atomic.Value {
 	pb := &mocks.ProposerBuilder{}
 	vs := &atomic.Value{}
-	pb.On("NewProposer", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(func(a uint64, b uint64, c uint64, d uint64, e int) bft.Proposer {
+	pb.On("NewProposer", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(func(a uint64, b uint64, c uint64, d uint64, e int, _ *types.Proposal) bft.Proposer {
 			return createView(controller, a, b, c, d, e, vs)
-		}, bft.Phase(bft.COMMITTED))
+		}, bft.Phase(bft.COMMITTED), (*types.Proposal)(nil))
 	controller.ProposerBuilder = pb
 	return vs
 }
@@ -965,7 +967,9 @@ func TestSyncInform(t *testing.T) {
 	reqTimer.On("StopTimers")
 	reqTimer.On("RestartTimers")
 	controllerMock := &mocks.ViewController{}
-	controllerMock.On("AbortView", mock.Anything)
+	controllerMock.On("AbortView", mock.Anything, mock.Anything)
+	controllerMock.On("AbortViewAndHold", mock.Anything, mock.Anything, mock.Anything).Return(true)
+	controllerMock.On("ReleaseViewWrite")
 
 	collector := bft.StateCollector{
 		SelfID:         0,
@@ -1378,14 +1382,15 @@ func TestRotateFromFollowerToLeader(t *testing.T) {
 }
 
 func TestDeliverTwiceOnceFromSyncAndOnceFromViewData(t *testing.T) {
-	// In this scenario a decision is delivered twice.
+	// In this scenario a decision could be delivered twice.
 	// Once by the synchronizer and a second time by the view data received during a view change.
-	// In the beginning there is a view change timeout and there is a view still running concurrently.
-	// Afterwards the view change is successful, but it does not include a decision made during the concurrent view.
+	// In the beginning there is a view change timeout, and the synchronizer is called.
+	// Afterwards the view change is successful, but it does not include a decision the other nodes made meanwhile.
 	// Later there is a second view change timeout and the synchronizer is called and delivers the decision.
 	// The checkpoint should be updated accordingly.
 	// Then the node receives a view data message which include the decision.
 	// If the checkpoint was updated correctly then this decision should not be delivered twice.
+	// The node never starts again a view it left, so it starts no view after a sync.
 
 	basicLog, err := zap.NewDevelopment()
 	require.NoError(t, err)
@@ -1582,7 +1587,6 @@ func TestDeliverTwiceOnceFromSyncAndOnceFromViewData(t *testing.T) {
 
 	synchronizerWG.Add(1)
 	commSendWG.Add(6) // fetch and send state after sync
-	leaderMonWG.Add(1)
 	ticker <- startTime.Add(5 * time.Second)
 	ticker <- startTime.Add(10 * time.Second)
 	ticker <- startTime.Add(9 * time.Second)
@@ -1591,22 +1595,8 @@ func TestDeliverTwiceOnceFromSyncAndOnceFromViewData(t *testing.T) {
 	synchronizerWG.Wait()
 	commSendWG.Wait()
 	synchronizer.AssertNumberOfCalls(t, "Sync", 1)
-	leaderMonWG.Wait()
 
-	// Concurrent view is running and a decision is delivered (by the other nodes)
-
-	commSendWG.Add(6) // send prepares
-	controller.ProcessMessages(1, prePrepareSeq1View0)
-	commSendWG.Wait()
-
-	commSendWG.Add(6) // send commits
-	controller.ProcessMessages(1, prepareSeq1View0)
-	controller.ProcessMessages(2, prepareSeq1View0)
-	controller.ProcessMessages(3, prepareSeq1View0)
-	controller.ProcessMessages(7, prepareSeq1View0)
-	commSendWG.Wait()
-
-	// A view change occurs (the new view message does not include the decision made by the concurrent view)
+	// A view change occurs (the new view message does not include the decision the other nodes made meanwhile)
 
 	verifierSigWG.Add(5)
 	leaderMonWG.Add(1)
@@ -1643,7 +1633,6 @@ func TestDeliverTwiceOnceFromSyncAndOnceFromViewData(t *testing.T) {
 	ticker <- startTime.Add(25 * time.Second) // view change timeout (with backoff)
 	synchronizerWG.Wait()
 	commSendWG.Wait()
-	leaderMonWG.Wait() // change view after sync returns
 	synchronizer.AssertNumberOfCalls(t, "Sync", 2)
 
 	// The view change continues
@@ -1668,41 +1657,6 @@ func TestDeliverTwiceOnceFromSyncAndOnceFromViewData(t *testing.T) {
 }
 
 var (
-	prePrepareSeq1View0 = &protos.Message{
-		Content: &protos.Message_PrePrepare{
-			PrePrepare: &protos.PrePrepare{
-				View: 0,
-				Seq:  1,
-				Proposal: &protos.Proposal{
-					Header:  []byte{0},
-					Payload: []byte{1},
-					Metadata: bft.MarshalOrPanic(&protos.ViewMetadata{
-						LatestSequence: 1,
-						ViewId:         0,
-					}),
-					VerificationSequence: 1,
-				},
-			},
-		},
-	}
-	proposalSeq1View0 = &types.Proposal{
-		Header:  []byte{0},
-		Payload: []byte{1},
-		Metadata: bft.MarshalOrPanic(&protos.ViewMetadata{
-			LatestSequence: 1,
-			ViewId:         0,
-		}),
-		VerificationSequence: 1,
-	}
-	prepareSeq1View0 = &protos.Message{
-		Content: &protos.Message_Prepare{
-			Prepare: &protos.Prepare{
-				View:   0,
-				Seq:    1,
-				Digest: proposalSeq1View0.Digest(),
-			},
-		},
-	}
 	viewDataSeq1View3    = createViewDataForDeliverTwiceTest(3, 1)
 	viewDataMsgSeq1View3 = &protos.Message{
 		Content: &protos.Message_ViewData{
@@ -1792,12 +1746,12 @@ func TestControllerKeepsRunningAfterDecideWaiterLeft(t *testing.T) {
 
 	views := make(chan *fakeProposer, 2)
 	pb := &mocks.ProposerBuilder{}
-	pb.On("NewProposer", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(func(leader uint64, _ uint64, _ uint64, _ uint64, _ int) bft.Proposer {
+	pb.On("NewProposer", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		Return(func(leader uint64, _ uint64, _ uint64, _ uint64, _ int, _ *types.Proposal) bft.Proposer {
 			view := &fakeProposer{leader: leader, abortChan: make(chan struct{})}
 			views <- view
 			return view
-		}, bft.Phase(bft.COMMITTED))
+		}, bft.Phase(bft.COMMITTED), (*types.Proposal)(nil))
 
 	startedWG := sync.WaitGroup{}
 	startedWG.Add(1)
@@ -1832,7 +1786,7 @@ func TestControllerKeepsRunningAfterDecideWaiterLeft(t *testing.T) {
 	<-decided // the waiter in Decide left since its view was aborted
 	close(releaseDelivery)
 
-	controller.ViewChanged(1, 2)
+	controller.ViewChanged(1, 2, nil)
 	select {
 	case <-views:
 	case <-time.After(3 * time.Second):
@@ -1862,6 +1816,10 @@ func (*fakeProposer) LastProposal() *types.Proposal { return nil }
 func (*fakeProposer) FollowerLag() uint64 { return 0 }
 
 func (p *fakeProposer) Abort() {
+	p.AbortWithCancel(nil)
+}
+
+func (p *fakeProposer) AbortWithCancel(<-chan struct{}) {
 	p.abortOnce.Do(func() {
 		close(p.abortChan)
 	})
@@ -1896,4 +1854,110 @@ type rawRequestInspector struct{}
 
 func (rawRequestInspector) RequestID(req []byte) types.RequestInfo {
 	return types.RequestInfo{ClientID: "raw", ID: string(req)}
+}
+
+// TestControllerMessageVersion makes sure that the controller sends messages with its protocol version,
+// and processes only messages of the versions it supports.
+func TestControllerMessageVersion(t *testing.T) {
+	basicLog, err := zap.NewDevelopment()
+	require.NoError(t, err)
+
+	t.Run("sent messages carry the protocol version", func(t *testing.T) {
+		var sent []*protos.Message
+		comm := &mocks.CommMock{}
+		comm.On("SendConsensus", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			sent = append(sent, args.Get(1).(*protos.Message))
+		})
+		controller := &bft.Controller{
+			ID:        1,
+			N:         4,
+			NodesList: []uint64{1, 2, 3, 4},
+			Logger:    basicLog.Sugar(),
+			Comm:      comm,
+		}
+
+		msg := proto.Clone(heartbeat).(*protos.Message)
+		msg.Version = 0 // as the components build their messages
+		controller.SendConsensus(2, msg)
+		require.Len(t, sent, 1)
+		require.Equal(t, types.ProtocolVersion, sent[0].GetVersion())
+		require.Same(t, msg.GetHeartBeat(), sent[0].GetHeartBeat(), "the content was copied")
+		require.Zero(t, msg.GetVersion(), "the message passed in was modified")
+
+		sent = nil
+		controller.BroadcastConsensus(msg)
+		require.Len(t, sent, 3)
+		for _, m := range sent {
+			require.Equal(t, types.ProtocolVersion, m.GetVersion())
+			require.Same(t, sent[0], m, "the message should be made once for all the nodes")
+		}
+		require.Zero(t, msg.GetVersion(), "the message passed in was modified")
+
+		sent = nil
+		require.NotPanics(t, func() { controller.SendConsensus(2, nil) })
+		require.Len(t, sent, 1)
+	})
+
+	for _, test := range []struct {
+		description string
+		version     uint64
+		processed   bool
+	}{
+		{description: "a message without a version, from a node that predates versions", version: 0, processed: false},
+		{description: "a message of an earlier version", version: types.MinSupportedProtocolVersion - 1, processed: false},
+		{description: "a message of the current version", version: types.ProtocolVersion, processed: true},
+		{description: "a message of a later version", version: types.ProtocolVersion + 1, processed: false},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			leaderMon := &mocks.LeaderMonitor{}
+			leaderMon.On("ProcessMsg", mock.Anything, mock.Anything)
+			controller := &bft.Controller{
+				ID:            1,
+				Logger:        basicLog.Sugar(),
+				LeaderMonitor: leaderMon,
+			}
+
+			msg := proto.Clone(heartbeat).(*protos.Message)
+			msg.Version = test.version
+			controller.ProcessMessages(2, msg)
+
+			if test.processed {
+				leaderMon.AssertCalled(t, "ProcessMsg", uint64(2), msg)
+			} else {
+				leaderMon.AssertNotCalled(t, "ProcessMsg", mock.Anything, mock.Anything)
+			}
+		})
+	}
+
+	t.Run("a message of an unsupported version is warned about once per sender", func(t *testing.T) {
+		var warnings, unversioned atomic.Int32
+		logger := basicLog.WithOptions(zap.Hooks(func(entry zapcore.Entry) error {
+			if entry.Level == zapcore.WarnLevel && strings.Contains(entry.Message, "ignoring its messages") {
+				warnings.Add(1)
+				if strings.Contains(entry.Message, "without a protocol version") {
+					unversioned.Add(1)
+				}
+			}
+			return nil
+		})).Sugar()
+		controller := &bft.Controller{ID: 1, Logger: logger}
+
+		msg := proto.Clone(heartbeat).(*protos.Message)
+		msg.Version = types.ProtocolVersion + 1
+		for range 3 {
+			controller.ProcessMessages(2, msg)
+		}
+		require.Equal(t, int32(1), warnings.Load())
+
+		msg = proto.Clone(msg).(*protos.Message)
+		msg.Version = types.ProtocolVersion + 2
+		controller.ProcessMessages(2, msg) // another version, so that a faulty sender can't grow what is kept
+		require.Equal(t, int32(1), warnings.Load())
+
+		msg = proto.Clone(msg).(*protos.Message)
+		msg.Version = 0
+		controller.ProcessMessages(3, msg) // another sender, without a version
+		require.Equal(t, int32(2), warnings.Load())
+		require.Equal(t, int32(1), unversioned.Load(), "a sender without a version gets its own warning")
+	})
 }

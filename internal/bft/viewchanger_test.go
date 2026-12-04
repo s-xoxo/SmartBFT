@@ -7,6 +7,7 @@ package bft_test
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -87,6 +88,16 @@ func TestViewChangerBasic(*testing.T) {
 	vc.Stop()
 }
 
+// expectAbortAndHold sets the controller expectations for a view change path:
+// joining the view change aborts the view directly, and writing the record
+// aborts and holds it.
+func expectAbortAndHold(controller *mocks.ViewController) {
+	controller.On("AbortView", mock.Anything, mock.Anything)
+	controller.On("AbortViewAndHold", mock.Anything, mock.Anything, mock.Anything).Return(true)
+	controller.On("ReleaseViewWrite")
+	controller.On("LeaveView", mock.Anything)
+}
+
 func TestStartViewChange(t *testing.T) {
 	// Test that when StartViewChange is called it broadcasts a message
 
@@ -101,7 +112,7 @@ func TestStartViewChange(t *testing.T) {
 	require.NoError(t, err)
 	log := basicLog.Sugar()
 	controller := &mocks.ViewController{}
-	controller.On("AbortView", mock.Anything)
+	expectAbortAndHold(controller)
 
 	vc := &bft.ViewChanger{
 		N:             4,
@@ -126,114 +137,182 @@ func TestStartViewChange(t *testing.T) {
 	controller.AssertNumberOfCalls(t, "AbortView", 1)
 }
 
+// viewChangeTest is a view changer of node 0 in a cluster of n nodes, with the mocks a view change uses.
+type viewChangeTest struct {
+	vc            *bft.ViewChanger
+	comm          *mocks.CommMock
+	controller    *mocks.ViewController
+	state         *mocks.State
+	reqTimer      *mocks.RequestsTimer
+	broadcastChan chan *protos.Message
+	sendChan      chan *protos.Message
+	ticker        chan time.Time
+	now           time.Time
+
+	lock   sync.Mutex
+	events []string // what the view changer did, in order
+}
+
+func (vt *viewChangeTest) record(event string) {
+	vt.lock.Lock()
+	defer vt.lock.Unlock()
+	vt.events = append(vt.events, event)
+}
+
+// takeEvents returns what the view changer did since the last call.
+func (vt *viewChangeTest) takeEvents() []string {
+	vt.lock.Lock()
+	defer vt.lock.Unlock()
+	events := vt.events
+	vt.events = nil
+	return events
+}
+
+// newViewChangeTest starts a view changer that expects the given number of view changes.
+func newViewChangeTest(t *testing.T, n uint64, viewChanges int) *viewChangeTest {
+	vt := &viewChangeTest{
+		comm:          &mocks.CommMock{},
+		controller:    &mocks.ViewController{},
+		state:         &mocks.State{},
+		reqTimer:      &mocks.RequestsTimer{},
+		broadcastChan: make(chan *protos.Message, viewChanges),
+		sendChan:      make(chan *protos.Message, viewChanges),
+		ticker:        make(chan time.Time),
+		now:           time.Now(),
+	}
+	vt.comm.On("BroadcastConsensus", mock.Anything).Run(func(args mock.Arguments) {
+		vt.record("broadcast view change")
+		vt.broadcastChan <- args.Get(0).(*protos.Message)
+	}).Times(viewChanges)
+	vt.comm.On("SendConsensus", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		vt.record("send view data")
+		vt.sendChan <- args.Get(1).(*protos.Message)
+	}).Times(viewChanges)
+	signer := &mocks.SignerMock{}
+	signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
+	basicLog, err := zap.NewDevelopment()
+	require.NoError(t, err)
+	vt.reqTimer.On("StopTimers")
+	vt.controller.On("AbortView", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		vt.record(fmt.Sprintf("abort %d", args.Get(0)))
+	})
+	vt.controller.On("AbortViewAndHold", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		vt.record(fmt.Sprintf("abort and hold %d", args.Get(0)))
+	}).Return(true)
+	vt.controller.On("LeaveView", mock.Anything).Run(func(args mock.Arguments) {
+		vt.record(fmt.Sprintf("leave %d", args.Get(0)))
+	})
+	vt.controller.On("ReleaseViewWrite").Run(func(mock.Arguments) {
+		vt.record("release")
+	})
+	vt.state.On("Save", mock.Anything, false).Run(func(mock.Arguments) {
+		vt.record("save")
+	}).Return(nil)
+
+	nodes := make([]uint64, 0, n)
+	for id := range n {
+		nodes = append(nodes, id)
+	}
+	vt.vc = &bft.ViewChanger{
+		SelfID:            0,
+		N:                 n,
+		NodesList:         nodes,
+		Comm:              vt.comm,
+		Signer:            signer,
+		Logger:            basicLog.Sugar(),
+		RequestsTimer:     vt.reqTimer,
+		Ticker:            vt.ticker,
+		ResendTimeout:     time.Minute,
+		ViewChangeTimeout: time.Minute,
+		InFlight:          &bft.InFlightData{},
+		Checkpoint:        &types.Checkpoint{},
+		Controller:        vt.controller,
+		InMsqQSize:        0,
+		State:             vt.state,
+	}
+	vt.vc.Start(0)
+	t.Cleanup(vt.vc.Stop)
+	return vt
+}
+
+// handle gives the view changer a message and returns once it has processed it.
+// With no queue, the view changer takes the message right away, and it takes the tick only once it is done with it.
+// The tick changes nothing, since no timeout has passed.
+func (vt *viewChangeTest) handle(sender uint64, m *protos.Message) {
+	vt.vc.HandleMessage(sender, m)
+	vt.ticker <- vt.now
+}
+
+// sent returns the next message the view changer sent on the given channel, which must already be there.
+func sent(t *testing.T, ch chan *protos.Message, msgAndArgs ...any) *protos.Message {
+	t.Helper()
+	require.NotEmpty(t, ch, msgAndArgs...)
+	return <-ch
+}
+
 func TestViewChangeProcess(t *testing.T) {
 	// Test the view change messages handling and process until sending a viewData message
+	vt := newViewChangeTest(t, 4, 2)
 
-	for _, testCase := range []struct {
-		description string
-		speedup     bool
-	}{
-		{
-			description: "without speedup",
-			speedup:     false,
-		},
-		{
-			description: "with speedup",
-			speedup:     true,
-		},
-	} {
-		t.Run(testCase.description, func(t *testing.T) {
-			comm := &mocks.CommMock{}
-			broadcastChan := make(chan *protos.Message)
-			comm.On("BroadcastConsensus", mock.Anything).Run(func(args mock.Arguments) {
-				m := args.Get(0).(*protos.Message)
-				broadcastChan <- m
-			}).Twice()
-			sendChan := make(chan *protos.Message)
-			comm.On("SendConsensus", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-				m := args.Get(1).(*protos.Message)
-				sendChan <- m
-			}).Twice()
-			signer := &mocks.SignerMock{}
-			signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
-			basicLog, err := zap.NewDevelopment()
-			require.NoError(t, err)
-			log := basicLog.Sugar()
-			reqTimer := &mocks.RequestsTimer{}
-			reqTimer.On("StopTimers")
-			controller := &mocks.ViewController{}
-			controller.On("AbortView", mock.Anything)
-			state := &mocks.State{}
-			state.On("Save", mock.Anything, false).Return(nil)
+	vt.handle(1, viewChangeMsg)
+	vt.handle(2, viewChangeMsg)
+	require.NotNil(t, sent(t, vt.broadcastChan).GetViewChange())
+	require.NotNil(t, sent(t, vt.sendChan).GetViewData())
+	vt.comm.AssertCalled(t, "SendConsensus", uint64(1), mock.Anything)
+	vt.state.AssertNumberOfCalls(t, "Save", 1)
+	// the node leaves view 0, so that it is never started again, after it saved the view change and before
+	// it sends its view data, while it still holds the view
+	require.Equal(t, []string{
+		"broadcast view change", "abort 0", "abort and hold 0", "save", "leave 0", "release", "send view data",
+	}, vt.takeEvents())
 
-			vc := &bft.ViewChanger{
-				SelfID:            0,
-				N:                 4,
-				NodesList:         []uint64{0, 1, 2, 3},
-				Comm:              comm,
-				Signer:            signer,
-				Logger:            log,
-				RequestsTimer:     reqTimer,
-				Ticker:            make(chan time.Time),
-				InFlight:          &bft.InFlightData{},
-				Checkpoint:        &types.Checkpoint{},
-				Controller:        controller,
-				InMsqQSize:        100,
-				State:             state,
-				SpeedUpViewChange: testCase.speedup,
-			}
+	// sending viewChange messages with same view doesn't make a difference
+	vt.handle(1, viewChangeMsg)
+	vt.handle(2, viewChangeMsg)
 
-			vc.Start(0)
+	// sending viewChange messages with bigger view doesn't make a difference
+	msg3 := proto.Clone(viewChangeMsg).(*protos.Message)
+	msg3.GetViewChange().NextView = 3
+	vt.handle(2, msg3)
+	vt.handle(1, msg3)
+	require.Empty(t, vt.broadcastChan)
+	require.Empty(t, vt.sendChan)
 
-			vc.HandleMessage(1, viewChangeMsg)
-			vc.HandleMessage(2, viewChangeMsg)
-			if !testCase.speedup {
-				vc.HandleMessage(3, viewChangeMsg)
-			}
-			m := <-broadcastChan
-			require.NotNil(t, m.GetViewChange())
-			m = <-sendChan
-			require.NotNil(t, m.GetViewData())
-			comm.AssertCalled(t, "SendConsensus", uint64(1), mock.Anything)
-			state.AssertNumberOfCalls(t, "Save", 1)
+	// sending viewChange messages with the next view
+	msg2 := proto.Clone(viewChangeMsg).(*protos.Message)
+	msg2.GetViewChange().NextView = 2
+	vt.handle(2, msg2)
+	vt.handle(1, msg2)
+	require.NotNil(t, sent(t, vt.broadcastChan).GetViewChange())
+	require.NotNil(t, sent(t, vt.sendChan).GetViewData())
+	vt.comm.AssertCalled(t, "SendConsensus", uint64(2), mock.Anything)
+	require.Equal(t, []string{
+		"broadcast view change", "abort 1", "abort and hold 1", "save", "leave 1", "release", "send view data",
+	}, vt.takeEvents())
 
-			// sending viewChange messages with same view doesn't make a difference
-			vc.HandleMessage(1, viewChangeMsg)
-			vc.HandleMessage(2, viewChangeMsg)
-			if !testCase.speedup {
-				vc.HandleMessage(3, viewChangeMsg)
-			}
+	vt.reqTimer.AssertNumberOfCalls(t, "StopTimers", 2)
+	vt.controller.AssertNumberOfCalls(t, "AbortViewAndHold", 2)
+	vt.state.AssertNumberOfCalls(t, "Save", 2)
+}
 
-			// sending viewChange messages with bigger view doesn't make a difference
-			msg3 := proto.Clone(viewChangeMsg).(*protos.Message)
-			msg3.GetViewChange().NextView = 3
-			vc.HandleMessage(2, msg3)
-			vc.HandleMessage(1, msg3)
-			if !testCase.speedup {
-				vc.HandleMessage(3, msg3)
-			}
+func TestViewChangeJoinsAtFPlusOne(t *testing.T) {
+	// With 7 nodes f is 2 and the quorum is 5. A node joins the view change once it gets view change messages
+	// from f+1 = 3 nodes, and not before, and sends its view data once it gets them from Q-1 = 4 nodes, and not before.
+	vt := newViewChangeTest(t, 7, 1)
 
-			// sending viewChange messages with the next view
-			msg2 := proto.Clone(viewChangeMsg).(*protos.Message)
-			msg2.GetViewChange().NextView = 2
-			vc.HandleMessage(2, msg2)
-			vc.HandleMessage(1, msg2)
-			if !testCase.speedup {
-				vc.HandleMessage(3, msg2)
-			}
-			m = <-broadcastChan
-			require.NotNil(t, m.GetViewChange())
-			m = <-sendChan
-			require.NotNil(t, m.GetViewData())
-			comm.AssertCalled(t, "SendConsensus", uint64(2), mock.Anything)
+	vt.handle(1, viewChangeMsg)
+	vt.handle(2, viewChangeMsg)
+	require.Empty(t, vt.broadcastChan, "the node joined the view change after f view change messages")
 
-			reqTimer.AssertNumberOfCalls(t, "StopTimers", 2)
-			controller.AssertNumberOfCalls(t, "AbortView", 4)
-			state.AssertNumberOfCalls(t, "Save", 2)
+	vt.handle(3, viewChangeMsg)
+	require.NotNil(t, sent(t, vt.broadcastChan, "the node did not join the view change after f+1 view change messages").GetViewChange())
+	vt.controller.AssertCalled(t, "AbortView", uint64(0), mock.Anything)
+	require.Empty(t, vt.sendChan, "the node sent its view data after f+1 view change messages")
 
-			vc.Stop()
-		})
-	}
+	vt.handle(4, viewChangeMsg)
+	require.NotNil(t, sent(t, vt.sendChan, "the node did not send its view data after Q-1 view change messages").GetViewData())
+	vt.comm.AssertCalled(t, "SendConsensus", uint64(1), mock.Anything)
+	vt.state.AssertNumberOfCalls(t, "Save", 1)
 }
 
 func TestViewDataProcess(t *testing.T) {
@@ -242,9 +321,10 @@ func TestViewDataProcess(t *testing.T) {
 	comm := &mocks.CommMock{}
 	broadcastChan := make(chan *protos.Message)
 	comm.On("BroadcastConsensus", mock.Anything).Run(func(args mock.Arguments) {
-		m := args.Get(0).(*protos.Message)
-		broadcastChan <- m
-	}).Once()
+		if m := args.Get(0).(*protos.Message); m.GetNewView() != nil { // not the view change of the restore
+			broadcastChan <- m
+		}
+	}).Twice()
 	basicLog, err := zap.NewDevelopment()
 	require.NoError(t, err)
 	log := basicLog.Sugar()
@@ -256,12 +336,13 @@ func TestViewDataProcess(t *testing.T) {
 	controller := &mocks.ViewController{}
 	viewNumChan := make(chan uint64)
 	seqNumChan := make(chan uint64)
-	controller.On("ViewChanged", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+	controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		num := args.Get(0).(uint64)
 		viewNumChan <- num
 		num = args.Get(1).(uint64)
 		seqNumChan <- num
 	}).Return(nil).Once()
+	expectAbortAndHold(controller)
 	signer := &mocks.SignerMock{}
 	signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
 	checkpoint := types.Checkpoint{}
@@ -288,7 +369,7 @@ func TestViewDataProcess(t *testing.T) {
 		State:         state,
 	}
 
-	vc.Start(1)
+	restoreViewChange(t, vc, 1)
 
 	verifierSigWG.Add(1)
 	vc.HandleMessage(0, viewDataMsg1)
@@ -333,12 +414,13 @@ func TestNewViewProcess(t *testing.T) {
 	controller := &mocks.ViewController{}
 	viewNumChan := make(chan uint64)
 	seqNumChan := make(chan uint64)
-	controller.On("ViewChanged", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+	controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		num := args.Get(0).(uint64)
 		viewNumChan <- num
 		num = args.Get(1).(uint64)
 		seqNumChan <- num
 	}).Return(nil).Once()
+	expectAbortAndHold(controller)
 	checkpoint := types.Checkpoint{}
 	checkpoint.Set(lastDecision, lastDecisionSignatures)
 	reqTimer := &mocks.RequestsTimer{}
@@ -360,7 +442,7 @@ func TestNewViewProcess(t *testing.T) {
 		State:         state,
 	}
 
-	vc.Start(2)
+	restoreViewChange(t, vc, 2)
 
 	// create a valid viewData message
 	vd2 := proto.Clone(vd).(*protos.ViewData)
@@ -421,13 +503,13 @@ func TestNormalProcess(t *testing.T) {
 	controller := &mocks.ViewController{}
 	viewNumChan := make(chan uint64)
 	seqNumChan := make(chan uint64)
-	controller.On("ViewChanged", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+	controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		num := args.Get(0).(uint64)
 		viewNumChan <- num
 		num = args.Get(1).(uint64)
 		seqNumChan <- num
 	}).Return(nil).Once()
-	controller.On("AbortView", mock.Anything)
+	expectAbortAndHold(controller)
 	reqTimer := &mocks.RequestsTimer{}
 	reqTimer.On("StopTimers")
 	reqTimer.On("RestartTimers")
@@ -472,7 +554,7 @@ func TestNormalProcess(t *testing.T) {
 	num = <-seqNumChan
 	require.Equal(t, uint64(2), num)
 
-	controller.AssertNumberOfCalls(t, "AbortView", 2)
+	controller.AssertNumberOfCalls(t, "AbortViewAndHold", 2)
 	state.AssertNumberOfCalls(t, "Save", 2)
 
 	vc.Stop()
@@ -806,7 +888,7 @@ func TestBadNewViewMessage(t *testing.T) {
 		},
 		{
 			description:           "last decision not set",
-			expectedMessageLogged: "is not set",
+			expectedMessageLogged: "but the last decision of",
 			mutateVerifySig: func(verifierMock *mocks.VerifierMock) {
 			},
 			mutateNewView: func(m *protos.Message) {
@@ -907,7 +989,7 @@ func TestBadNewViewMessage(t *testing.T) {
 				InMsqQSize:   100,
 			}
 
-			vc.Start(1)
+			restoreViewChange(t, vc, 1)
 
 			vdBytes := bft.MarshalOrPanic(vd)
 			signed := make([]*protos.SignedViewData, 0)
@@ -966,7 +1048,7 @@ func TestResendViewChangeMessage(t *testing.T) {
 	require.NoError(t, err)
 	log := basicLog.Sugar()
 	controller := &mocks.ViewController{}
-	controller.On("AbortView", mock.Anything)
+	expectAbortAndHold(controller)
 
 	vc := &bft.ViewChanger{
 		N:                 4,
@@ -1027,7 +1109,7 @@ func TestViewChangerTimeout(t *testing.T) {
 	})
 	controller := &mocks.ViewController{}
 	controllerWG := sync.WaitGroup{}
-	controller.On("AbortView", mock.Anything).Run(func(args mock.Arguments) {
+	controller.On("AbortView", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		controllerWG.Done()
 	})
 
@@ -1085,7 +1167,7 @@ func TestBackOff(t *testing.T) {
 	})
 	controller := &mocks.ViewController{}
 	controllerWG := sync.WaitGroup{}
-	controller.On("AbortView", mock.Anything).Run(func(args mock.Arguments) {
+	controller.On("AbortView", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		controllerWG.Done()
 	})
 
@@ -1152,13 +1234,13 @@ func TestCommitLastDecision(t *testing.T) {
 	controller := &mocks.ViewController{}
 	viewNumChan := make(chan uint64)
 	seqNumChan := make(chan uint64)
-	controller.On("ViewChanged", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+	controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		num := args.Get(0).(uint64)
 		viewNumChan <- num
 		num = args.Get(1).(uint64)
 		seqNumChan <- num
 	}).Return(nil).Once()
-	controller.On("AbortView", mock.Anything)
+	expectAbortAndHold(controller)
 	reqTimer := &mocks.RequestsTimer{}
 	reqTimer.On("StopTimers")
 	reqTimer.On("RestartTimers")
@@ -1223,7 +1305,7 @@ func TestCommitLastDecision(t *testing.T) {
 	num = <-seqNumChan
 	require.Equal(t, uint64(3), num)
 
-	controller.AssertNumberOfCalls(t, "AbortView", 2)
+	controller.AssertNumberOfCalls(t, "AbortViewAndHold", 2)
 	app.AssertNumberOfCalls(t, "Deliver", 1)
 	pruner.AssertNumberOfCalls(t, "MaybePruneRevokedRequests", 1)
 	state.AssertNumberOfCalls(t, "Save", 2)
@@ -1300,7 +1382,7 @@ func TestFarBehindLastDecisionAndSync(t *testing.T) {
 		},
 	}
 
-	vc.Start(1)
+	restoreViewChange(t, vc, 1)
 
 	synchronizerWG.Add(1)
 	vc.HandleMessage(1, msg)
@@ -1366,7 +1448,7 @@ func TestInFlightProposalInViewData(t *testing.T) {
 			reqTimer := &mocks.RequestsTimer{}
 			reqTimer.On("StopTimers")
 			controller := &mocks.ViewController{}
-			controller.On("AbortView", mock.Anything)
+			expectAbortAndHold(controller)
 			checkpoint := types.Checkpoint{}
 			checkpoint.Set(lastDecision, lastDecisionSignatures)
 			state := &mocks.State{}
@@ -1408,7 +1490,7 @@ func TestInFlightProposalInViewData(t *testing.T) {
 			vc.Stop()
 
 			reqTimer.AssertNumberOfCalls(t, "StopTimers", 1)
-			controller.AssertNumberOfCalls(t, "AbortView", 2)
+			controller.AssertNumberOfCalls(t, "AbortViewAndHold", 1)
 			state.AssertNumberOfCalls(t, "Save", 1)
 		})
 	}
@@ -1586,7 +1668,7 @@ func TestInformViewChanger(t *testing.T) {
 	require.NoError(t, err)
 	log := basicLog.Sugar()
 	controller := &mocks.ViewController{}
-	controller.On("AbortView", mock.Anything)
+	expectAbortAndHold(controller)
 
 	vc := &bft.ViewChanger{
 		N:             4,
@@ -1634,7 +1716,7 @@ func TestInformNewViewDoesNotBlock(t *testing.T) {
 	basicLog, err := zap.NewDevelopment()
 	require.NoError(t, err)
 	controller := &mocks.ViewController{}
-	controller.On("AbortView", mock.Anything)
+	expectAbortAndHold(controller)
 
 	vc := &bft.ViewChanger{
 		N:             4,
@@ -1680,6 +1762,69 @@ func TestInformNewViewDoesNotBlock(t *testing.T) {
 	vc.Stop()
 }
 
+func TestRestoreViewChangeWithControllerAhead(t *testing.T) {
+	comm := &mocks.CommMock{}
+	broadcastChan := make(chan *protos.Message)
+	comm.On("BroadcastConsensus", mock.Anything).Run(func(args mock.Arguments) {
+		m := args.Get(0).(*protos.Message)
+		broadcastChan <- m
+	}).Once()
+	sendChan := make(chan *protos.Message)
+	comm.On("SendConsensus", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		m := args.Get(1).(*protos.Message)
+		sendChan <- m
+	}).Once()
+	signer := &mocks.SignerMock{}
+	signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
+	basicLog, err := zap.NewDevelopment()
+	require.NoError(t, err)
+	log := basicLog.Sugar()
+	reqTimer := &mocks.RequestsTimer{}
+	reqTimer.On("StopTimers")
+	controller := &mocks.ViewController{}
+	// syncOnStart has already moved the controller to a newer view than the one
+	// whose view change is being restored.
+	controller.On("AbortViewAndHold", mock.Anything, mock.Anything, mock.Anything).Return(false)
+	controller.On("AbortView", mock.Anything, mock.Anything)
+
+	vc := &bft.ViewChanger{
+		SelfID:        0,
+		N:             4,
+		NodesList:     []uint64{0, 1, 2, 3},
+		Comm:          comm,
+		Signer:        signer,
+		Logger:        log,
+		RequestsTimer: reqTimer,
+		Ticker:        make(chan time.Time),
+		InFlight:      &bft.InFlightData{},
+		Checkpoint:    &types.Checkpoint{},
+		Controller:    controller,
+		InMsqQSize:    100,
+	}
+
+	restoreChan := make(chan struct{}, 1)
+	restoreChan <- struct{}{}
+	vc.Restore = restoreChan
+
+	vc.Start(5)
+
+	select {
+	case m := <-broadcastChan:
+		require.NotNil(t, m.GetViewChange())
+	case <-time.After(time.Second):
+		require.Fail(t, "the restored view change was not broadcast")
+	}
+
+	select {
+	case m := <-sendChan:
+		require.NotNil(t, m.GetViewData(), "the restored view change ended without sending its view data")
+	case <-time.After(time.Second):
+		require.Fail(t, "the restored view change ended without sending its view data")
+	}
+
+	vc.Stop()
+}
+
 func TestRestoreViewChange(t *testing.T) {
 	comm := &mocks.CommMock{}
 	broadcastChan := make(chan *protos.Message)
@@ -1700,7 +1845,7 @@ func TestRestoreViewChange(t *testing.T) {
 	reqTimer := &mocks.RequestsTimer{}
 	reqTimer.On("StopTimers")
 	controller := &mocks.ViewController{}
-	controller.On("AbortView", mock.Anything)
+	expectAbortAndHold(controller)
 
 	vc := &bft.ViewChanger{
 		SelfID:        0,
@@ -1981,80 +2126,69 @@ func TestCheckInFlightWithProposal(t *testing.T) {
 	}
 }
 
-func TestCommitInFlight(t *testing.T) {
+// TestCarryInFlight makes sure that a new view with an in flight proposal that may have been decided carries it into
+// the new view, with its bytes unchanged, instead of committing it in the view it was proposed in. The node writes no
+// new view record, since the pre-prepare that the new view saves for the carried proposal is the record. If the node
+// decides the proposal while it stops its view, it still carries it, to vote for it, and if it decides another proposal
+// there, it doesn't change the view.
+func TestCarryInFlight(t *testing.T) {
+	for _, decidedOnAbort := range []string{"nothing", "the in flight proposal", "another proposal"} {
+		t.Run("decided while the view stops: "+decidedOnAbort, func(t *testing.T) {
+			testCarryInFlight(t, decidedOnAbort)
+		})
+	}
+}
+
+func testCarryInFlight(t *testing.T, decidedOnAbort string) {
 	comm := &mocks.CommMock{}
 	msgChan := make(chan *protos.Message)
 	comm.On("BroadcastConsensus", mock.Anything).Run(func(args mock.Arguments) {
 		m := args.Get(0).(*protos.Message)
 		msgChan <- m
 	})
-	basicLog, err := zap.NewDevelopment()
-	require.NoError(t, err)
-	log := basicLog.Sugar()
 	signer := &mocks.SignerMock{}
 	signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
-	signWG := sync.WaitGroup{}
-	signer.On("SignProposal", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-		signWG.Done()
-	}).Return(&types.Signature{
-		ID:    1,
-		Value: []byte{4},
-	})
 	verifier := &mocks.VerifierMock{}
 	verifier.On("VerifySignature", mock.Anything).Return(nil)
 	verifier.On("VerifyConsenterSig", mock.Anything, mock.Anything).Return(nil, nil)
-	inFlightRequests := []types.RequestInfo{{ClientID: "1", ID: "1"}, {ClientID: "1", ID: "2"}}
-	verifier.On("RequestsFromProposal", mock.Anything).Return(inFlightRequests)
-	controller := &mocks.ViewController{}
-	viewNumChan := make(chan uint64)
-	seqNumChan := make(chan uint64)
-	controller.On("ViewChanged", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-		num := args.Get(0).(uint64)
-		viewNumChan <- num
-		num = args.Get(1).(uint64)
-		seqNumChan <- num
-	}).Return(nil).Once()
-	controller.On("AbortView", mock.Anything)
+	checkpoint := types.Checkpoint{}
+	checkpoint.Set(lastDecision, lastDecisionSignatures)
+	viewData := preparedInFlightViewData()
+	carried := proposalFromViewData(viewData)
+	// The view is stopped when the view change starts, and again when the node acts on the new view message, with the
+	// proposal it carries, so that a view the controller runs with another one isn't stopped.
+	decided := map[string]*types.Proposal{
+		"the in flight proposal": &carried,
+		"another proposal":       {Payload: []byte{9}, Header: carried.Header, Metadata: carried.Metadata, VerificationSequence: 1},
+	}[decidedOnAbort]
+	var abortedFor []*types.Proposal
+	controller, viewChangedChan := newRecordingViewController(func(carriedArg *types.Proposal) {
+		if abortedFor = append(abortedFor, carriedArg); len(abortedFor) == 2 && decided != nil {
+			checkpoint.Set(*decided, lastDecisionSignatures)
+		}
+	})
 	reqTimer := &mocks.RequestsTimer{}
 	reqTimer.On("StopTimers")
 	reqTimer.On("RestartTimers")
-	reqTimer.On("RemoveRequest", mock.Anything).Return(nil)
-	checkpoint := types.Checkpoint{}
-	checkpoint.Set(lastDecision, lastDecisionSignatures)
 	app := &mocks.ApplicationMock{}
-	appChan := make(chan types.Proposal)
-	app.On("Deliver", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-		prop := args.Get(0).(types.Proposal)
-		sign := args.Get(1).([]types.Signature)
-		checkpoint.Set(prop, sign)
-		appChan <- prop
-	}).Return(types.Reconfig{InLatestDecision: false})
-	pruner := &mocks.Pruner{}
-	pruner.On("MaybePruneRevokedRequests")
 
-	histograms := &histogramsRecorder{}
-	sched := make(chan time.Time)
 	state := &bft.StateRecorder{}
 	vc := &bft.ViewChanger{
-		SelfID:           1,
-		N:                4,
-		NodesList:        []uint64{0, 1, 2, 3},
-		Comm:             comm,
-		Logger:           log,
-		Verifier:         verifier,
-		Controller:       controller,
-		Signer:           signer,
-		RequestsTimer:    reqTimer,
-		Ticker:           sched,
-		InFlight:         &bft.InFlightData{},
-		Checkpoint:       &checkpoint,
-		ViewSequences:    &atomic.Value{},
-		State:            state,
-		InMsqQSize:       int(types.DefaultConfig.IncomingMessageBufferSize),
-		Application:      app,
-		Pruner:           pruner,
-		MetricsBlacklist: api.NewMetricsBlacklist(&disabled.Provider{}),
-		MetricsView:      api.NewMetricsView(histograms),
+		SelfID:        1,
+		N:             4,
+		NodesList:     []uint64{0, 1, 2, 3},
+		Comm:          comm,
+		Logger:        zap.NewNop().Sugar(),
+		Verifier:      verifier,
+		Controller:    controller,
+		Signer:        signer,
+		RequestsTimer: reqTimer,
+		Ticker:        make(chan time.Time),
+		InFlight:      &bft.InFlightData{},
+		Checkpoint:    &checkpoint,
+		State:         state,
+		InMsqQSize:    int(types.DefaultConfig.IncomingMessageBufferSize),
+		Application:   app,
 	}
 
 	vc.Start(0)
@@ -2064,29 +2198,8 @@ func TestCommitInFlight(t *testing.T) {
 	m := <-msgChan
 	require.NotNil(t, m.GetViewChange())
 
-	inFlightProposal := types.Proposal{
-		Payload: []byte{1},
-		Header:  []byte{2},
-		Metadata: bft.MarshalOrPanic(&protos.ViewMetadata{
-			LatestSequence: 2,
-			ViewId:         0,
-		}),
-		VerificationSequence: 1,
-	}
-
-	viewData := proto.Clone(vd).(*protos.ViewData)
-	viewData.InFlightProposal = &protos.Proposal{
-		Payload:              inFlightProposal.Payload,
-		Header:               inFlightProposal.Header,
-		Metadata:             inFlightProposal.Metadata,
-		VerificationSequence: uint64(inFlightProposal.VerificationSequence),
-	}
-	viewData.InFlightPrepared = true
-
 	msg := proto.Clone(viewDataMsg1).(*protos.Message)
 	msg.GetViewData().RawViewData = bft.MarshalOrPanic(viewData)
-
-	signWG.Add(1)
 
 	vc.HandleMessage(0, msg)
 	msg2 := proto.Clone(msg).(*protos.Message)
@@ -2095,59 +2208,123 @@ func TestCommitInFlight(t *testing.T) {
 	m = <-msgChan
 	require.NotNil(t, m.GetNewView())
 
-	go func() {
-		sched <- time.Now()
-		sched <- time.Now()
-	}()
-
-	signWG.Wait()
-
-	commitMsg := &protos.Message{
-		Content: &protos.Message_Commit{
-			Commit: &protos.Commit{
-				View:   0,
-				Seq:    2,
-				Digest: inFlightProposal.Digest(),
-				Signature: &protos.Signature{
-					Signer: 0,
-					Value:  []byte{4},
-				},
-			},
-		},
-	}
-	vc.HandleViewMessage(0, commitMsg)
-	commitMsg2 := proto.Clone(commitMsg).(*protos.Message)
-	commitMsg2.GetCommit().Signature.Signer = 2
-	vc.HandleViewMessage(2, commitMsg2)
-
-	m = <-msgChan
-	require.NotNil(t, m.GetCommit())
-
-	delivered := <-appChan
-	require.Equal(t, inFlightProposal, delivered)
-
-	num := <-viewNumChan
-	require.Equal(t, uint64(1), num)
-	num = <-seqNumChan
-	require.Equal(t, uint64(3), num)
-
-	controller.AssertNumberOfCalls(t, "AbortView", 2)
-	pruner.AssertNumberOfCalls(t, "MaybePruneRevokedRequests", 1)
-	// the requests of the in flight proposal are removed from the pool once it is decided
-	for _, req := range inFlightRequests {
-		reqTimer.AssertCalled(t, "RemoveRequest", req)
-	}
-	// the time it took to process the in flight proposal is measured from when its view started
-	latencies := histograms.observed("view_latency_batch_processing")
-	require.Len(t, latencies, 1)
-	for _, latency := range latencies {
-		require.Less(t, latency, time.Minute.Seconds())
+	switch decidedOnAbort {
+	case "nothing":
+		require.Equal(t, viewChanged{view: 1, seq: 2, carried: &carried}, waitForViewChanged(t, viewChangedChan))
+	case "the in flight proposal":
+		// it carries it all the same, to vote for it
+		require.Equal(t, viewChanged{view: 1, seq: 2, carried: &carried}, waitForViewChanged(t, viewChangedChan))
 	}
 
 	vc.Stop()
 
-	require.Equal(t, []bool{false, false}, state.TruncateTo,
-		"a view change and a new view must not truncate the WAL in this change")
+	if decidedOnAbort == "another proposal" {
+		require.Empty(t, viewChangedChan, "the node changed the view though it decided another proposal")
+		controller.AssertNumberOfCalls(t, "ReleaseViewWrite", 2) // once for its view data, once for this
+	}
+
+	app.AssertNotCalled(t, "Deliver", mock.Anything, mock.Anything)
+	require.Equal(t, []*types.Proposal{nil, &carried}, abortedFor)
+	require.NotNil(t, state.SavedMessages[0].GetViewChange())
+	require.Len(t, state.SavedMessages, 1, "the node wrote a new view record")
+	require.NotContains(t, state.TruncateTo, true)
+}
+
+// TestAlreadyDecidedInFlightProposal makes sure that a node that already decided the in flight proposal carries it into
+// the new view all the same, to vote for it there, and that a node that decided later ones too doesn't: it writes the
+// new view record and starts the new view after its last decision.
+func TestAlreadyDecidedInFlightProposal(t *testing.T) {
+	for _, lastDecision := range []uint64{2, 3} { // the in flight proposal is at sequence 2
+		t.Run(fmt.Sprintf("last decision at %d", lastDecision), func(t *testing.T) {
+			verifier := &mocks.VerifierMock{}
+			verifier.On("VerifySignature", mock.Anything).Return(nil)
+			verifier.On("VerifyConsenterSig", mock.Anything, mock.Anything).Return(nil, nil)
+
+			vc, app, _ := newViewChangerWithInFlight(t, verifier) // its last decision is the in flight proposal
+			if lastDecision > 2 {
+				vc.Checkpoint.Set(types.Proposal{
+					Metadata: bft.MarshalOrPanic(&protos.ViewMetadata{LatestSequence: lastDecision, ViewId: 0}),
+				}, lastDecisionSignatures)
+			}
+			controller, viewChangedChan := newRecordingViewController(nil)
+			vc.Controller = controller
+			state := &bft.StateRecorder{}
+			vc.State = state
+
+			restoreViewChange(t, vc, 1)
+			defer vc.Stop()
+
+			raw := bft.MarshalOrPanic(preparedInFlightViewData())
+			vc.HandleMessage(1, &protos.Message{
+				Content: &protos.Message_NewView{
+					NewView: &protos.NewView{
+						SignedViewData: []*protos.SignedViewData{
+							{RawViewData: raw, Signer: 0},
+							{RawViewData: raw, Signer: 1},
+							{RawViewData: raw, Signer: 2},
+						},
+					},
+				},
+			})
+
+			changed := waitForViewChanged(t, viewChangedChan)
+			app.AssertNotCalled(t, "Deliver", mock.Anything, mock.Anything)
+			if lastDecision == 2 {
+				inFlight := proposalFromViewData(preparedInFlightViewData())
+				require.Equal(t, viewChanged{view: 1, seq: 2, carried: &inFlight}, changed)
+				for _, saved := range state.SavedMessages {
+					require.Nil(t, saved.GetNewView(), "the node wrote a new view record")
+				}
+				return
+			}
+			require.Equal(t, viewChanged{view: 1, seq: lastDecision + 1}, changed)
+			require.NotNil(t, state.SavedMessages[len(state.SavedMessages)-1].GetNewView(), "the node writes the new view record")
+		})
+	}
+}
+
+func waitForViewChanged(t *testing.T, viewChangedChan <-chan viewChanged) viewChanged {
+	t.Helper()
+	select {
+	case changed := <-viewChangedChan:
+		return changed
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the node did not change the view")
+		return viewChanged{}
+	}
+}
+
+// viewChanged is what the view changer told the controller when the view changed.
+type viewChanged struct {
+	view, seq uint64
+	carried   *types.Proposal
+}
+
+// newRecordingViewController returns a controller that reports the view change it is told about, and calls onAbort, if
+// it is set, with the carried proposal when the view changer stops the view.
+func newRecordingViewController(onAbort func(carried *types.Proposal)) (*mocks.ViewController, chan viewChanged) {
+	viewChangedChan := make(chan viewChanged, 1)
+	controller := &mocks.ViewController{}
+	if onAbort != nil {
+		controller.On("AbortViewAndHold", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			onAbort(args.Get(1).(*types.Proposal))
+		}).Return(true)
+	}
+	controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		viewChangedChan <- viewChanged{args.Get(0).(uint64), args.Get(1).(uint64), args.Get(2).(*types.Proposal)}
+	}).Return(nil).Once()
+	expectAbortAndHold(controller)
+	return controller, viewChangedChan
+}
+
+// proposalFromViewData returns the in flight proposal of the given view data.
+func proposalFromViewData(viewData *protos.ViewData) types.Proposal {
+	return types.Proposal{
+		Header:               viewData.GetInFlightProposal().GetHeader(),
+		Payload:              viewData.GetInFlightProposal().GetPayload(),
+		Metadata:             viewData.GetInFlightProposal().GetMetadata(),
+		VerificationSequence: int64(viewData.GetInFlightProposal().GetVerificationSequence()),
+	}
 }
 
 // histogramsRecorder is a metrics provider that records the values observed by its histograms.
@@ -2185,152 +2362,6 @@ func (h *recordedHistogram) Observe(value float64) {
 	h.recorder.values[h.name] = append(h.recorder.values[h.name], value)
 }
 
-// TestInFlightViewMessageFromItselfWithWrongView makes sure that the view of the in flight proposal does not panic
-// when it gets a message with a wrong view from its leader, which is the node itself.
-func TestInFlightViewMessageFromItselfWithWrongView(t *testing.T) {
-	comm := &mocks.CommMock{}
-	msgChan := make(chan *protos.Message, 10)
-	comm.On("BroadcastConsensus", mock.Anything).Run(func(args mock.Arguments) {
-		msgChan <- args.Get(0).(*protos.Message)
-	})
-	basicLog, err := zap.NewDevelopment()
-	require.NoError(t, err)
-	panicked := make(chan string, 1)
-	log := basicLog.WithOptions(zap.WithPanicHook(zapcore.WriteThenGoexit), zap.Hooks(func(entry zapcore.Entry) error {
-		if entry.Level == zapcore.PanicLevel {
-			select {
-			case panicked <- entry.Message:
-			default:
-			}
-		}
-		return nil
-	})).Sugar()
-	signer := &mocks.SignerMock{}
-	signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
-	signed := make(chan struct{}, 1)
-	signer.On("SignProposal", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-		signed <- struct{}{}
-	}).Return(&types.Signature{
-		ID:    1,
-		Value: []byte{4},
-	})
-	verifier := &mocks.VerifierMock{}
-	verifier.On("VerifySignature", mock.Anything).Return(nil)
-	verifier.On("VerifyConsenterSig", mock.Anything, mock.Anything).Return(nil, nil)
-	verifier.On("RequestsFromProposal", mock.Anything).Return(nil)
-	controller := &mocks.ViewController{}
-	controller.On("ViewChanged", mock.Anything, mock.Anything).Return(nil).Maybe()
-	controller.On("AbortView", mock.Anything)
-	reqTimer := &mocks.RequestsTimer{}
-	reqTimer.On("StopTimers")
-	reqTimer.On("RestartTimers")
-	checkpoint := types.Checkpoint{}
-	checkpoint.Set(lastDecision, lastDecisionSignatures)
-	synchronizer := &mocks.Synchronizer{}
-	synced := make(chan struct{}, 1)
-	synchronizer.On("Sync").Run(func(args mock.Arguments) {
-		select {
-		case synced <- struct{}{}:
-		default:
-		}
-	}).Return()
-
-	sched := make(chan time.Time)
-	vc := &bft.ViewChanger{
-		SelfID:           1,
-		N:                4,
-		NodesList:        []uint64{0, 1, 2, 3},
-		Comm:             comm,
-		Logger:           log,
-		Verifier:         verifier,
-		Controller:       controller,
-		Signer:           signer,
-		RequestsTimer:    reqTimer,
-		Ticker:           sched,
-		InFlight:         &bft.InFlightData{},
-		Checkpoint:       &checkpoint,
-		ViewSequences:    &atomic.Value{},
-		State:            &bft.StateRecorder{},
-		InMsqQSize:       int(types.DefaultConfig.IncomingMessageBufferSize),
-		Synchronizer:     synchronizer,
-		MetricsBlacklist: api.NewMetricsBlacklist(&disabled.Provider{}),
-		MetricsView:      api.NewMetricsView(&disabled.Provider{}),
-	}
-
-	vc.Start(0)
-
-	vc.HandleMessage(2, viewChangeMsg)
-	vc.HandleMessage(3, viewChangeMsg)
-	m := <-msgChan
-	require.NotNil(t, m.GetViewChange())
-
-	inFlightProposal := types.Proposal{
-		Payload: []byte{1},
-		Header:  []byte{2},
-		Metadata: bft.MarshalOrPanic(&protos.ViewMetadata{
-			LatestSequence: 2,
-			ViewId:         0,
-		}),
-		VerificationSequence: 1,
-	}
-	viewData := proto.Clone(vd).(*protos.ViewData)
-	viewData.InFlightProposal = &protos.Proposal{
-		Payload:              inFlightProposal.Payload,
-		Header:               inFlightProposal.Header,
-		Metadata:             inFlightProposal.Metadata,
-		VerificationSequence: uint64(inFlightProposal.VerificationSequence),
-	}
-	viewData.InFlightPrepared = true
-	msg := proto.Clone(viewDataMsg1).(*protos.Message)
-	msg.GetViewData().RawViewData = bft.MarshalOrPanic(viewData)
-	vc.HandleMessage(0, msg)
-	msg2 := proto.Clone(msg).(*protos.Message)
-	msg2.GetViewData().Signer = 2
-	vc.HandleMessage(2, msg2)
-	m = <-msgChan
-	require.NotNil(t, m.GetNewView())
-
-	// the view of the in flight proposal starts after two ticks
-	<-signed
-	sched <- time.Now()
-	sched <- time.Now()
-	require.Eventually(t, func() bool {
-		select {
-		case m := <-msgChan:
-			return m.GetCommit() != nil
-		default:
-			return false
-		}
-	}, 3*time.Second, 10*time.Millisecond, "the view of the in flight proposal did not start")
-
-	// a commit from a newer view, as if sent by this node, which is the leader of the view of the in flight proposal
-	vc.HandleViewMessage(1, &protos.Message{
-		Content: &protos.Message_Commit{
-			Commit: &protos.Commit{
-				View:   1,
-				Seq:    2,
-				Digest: inFlightProposal.Digest(),
-				Signature: &protos.Signature{
-					Signer: 1,
-					Value:  []byte{4},
-				},
-			},
-		},
-	})
-
-	select {
-	case message := <-panicked:
-		require.Fail(t, "the view of the in flight proposal panicked", message)
-		return // the view changer is gone, so it cannot be stopped
-	case <-synced:
-		// the view of the in flight proposal stopped and asked to sync, since the message is from a newer view
-	case <-time.After(3 * time.Second):
-		require.Fail(t, "the view of the in flight proposal neither stopped nor panicked")
-	}
-
-	vc.Stop()
-}
-
 func TestCommitWhileHavingInFlight(t *testing.T) {
 	comm := &mocks.CommMock{}
 	msgChan := make(chan *protos.Message, 1)
@@ -2365,8 +2396,8 @@ func TestCommitWhileHavingInFlight(t *testing.T) {
 	verifier.On("VerifyConsenterSig", mock.Anything, mock.Anything).Return(nil, nil)
 	verifier.On("RequestsFromProposal", mock.Anything).Return(nil)
 	controller := &mocks.ViewController{}
-	controller.On("ViewChanged", mock.Anything, mock.Anything)
-	controller.On("AbortView", mock.Anything)
+	controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything)
+	expectAbortAndHold(controller)
 	reqTimer := &mocks.RequestsTimer{}
 	reqTimer.On("StopTimers")
 	reqTimer.On("RestartTimers")
@@ -2397,7 +2428,6 @@ func TestCommitWhileHavingInFlight(t *testing.T) {
 		Ticker:        sched,
 		InFlight:      &bft.InFlightData{},
 		Checkpoint:    &checkpoint,
-		ViewSequences: &atomic.Value{},
 		State:         &bft.StateRecorder{},
 		InMsqQSize:    int(types.DefaultConfig.IncomingMessageBufferSize),
 		Application:   app,
@@ -2453,12 +2483,13 @@ func TestDontCommitInFlight(t *testing.T) {
 	controller := &mocks.ViewController{}
 	viewNumChan := make(chan uint64)
 	seqNumChan := make(chan uint64)
-	controller.On("ViewChanged", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+	controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		num := args.Get(0).(uint64)
 		viewNumChan <- num
 		num = args.Get(1).(uint64)
 		seqNumChan <- num
 	}).Return(nil).Once()
+	expectAbortAndHold(controller)
 	reqTimer := &mocks.RequestsTimer{}
 	reqTimer.On("RestartTimers")
 	app := &mocks.ApplicationMock{}
@@ -2526,14 +2557,16 @@ func TestDontCommitInFlight(t *testing.T) {
 	checkpoint.Set(inFlightProposal, lastDecisionSignatures)
 	vc.Checkpoint = &checkpoint
 
-	vc.Start(1)
+	restoreViewChange(t, vc, 1)
 
 	vc.HandleMessage(1, msg)
 
+	// the node already decided the in flight proposal, so it doesn't deliver it, but it carries it into view 1 at its
+	// sequence, to vote for it there
 	num := <-viewNumChan
 	require.Equal(t, uint64(1), num)
 	num = <-seqNumChan
-	require.Equal(t, uint64(3), num)
+	require.Equal(t, uint64(2), num)
 
 	vc.Stop()
 
@@ -2548,9 +2581,10 @@ func newViewChangerWithInFlight(t *testing.T, verifier api.Verifier) (*bft.ViewC
 	log := basicLog.Sugar()
 	viewChangedChan := make(chan uint64, 1)
 	controller := &mocks.ViewController{}
-	controller.On("ViewChanged", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+	controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 		viewChangedChan <- args.Get(0).(uint64)
 	}).Return(nil).Maybe()
+	expectAbortAndHold(controller)
 	reqTimer := &mocks.RequestsTimer{}
 	reqTimer.On("RestartTimers")
 	app := &mocks.ApplicationMock{}
@@ -2600,7 +2634,7 @@ func preparedInFlightViewData() *protos.ViewData {
 	return viewData
 }
 
-// TestNewViewWithForgedQuorum makes sure that a faulty leader cannot make this node commit an in flight
+// TestNewViewWithForgedQuorum makes sure that a faulty leader cannot make this node carry an in flight
 // proposal that was never prepared, neither by repeating the view data of a single node, nor by putting
 // another node's ID on it.
 func TestNewViewWithForgedQuorum(t *testing.T) {
@@ -2664,7 +2698,7 @@ func TestNewViewWithForgedQuorum(t *testing.T) {
 				return nil
 			})).Sugar()
 
-			vc.Start(1)
+			restoreViewChange(t, vc, 1)
 
 			vc.HandleMessage(1, &protos.Message{
 				Content: &protos.Message_NewView{
@@ -2745,7 +2779,7 @@ func TestNewViewWithoutQuorumSyncs(t *testing.T) {
 			}).Return()
 			vc.Synchronizer = synchronizer
 
-			vc.Start(1)
+			restoreViewChange(t, vc, 1)
 
 			msg := &protos.Message{
 				Content: &protos.Message_NewView{
@@ -2773,6 +2807,208 @@ func TestNewViewWithoutQuorumSyncs(t *testing.T) {
 
 			vc.Stop()
 
+			app.AssertNotCalled(t, "Deliver")
+		})
+	}
+}
+
+// TestNoOtherNewViewAfterTheInFlightProposalIsRefused makes sure that a node that acts on a new view message with an
+// in flight proposal doesn't act on another new view message for the same view, even when it can't carry the in
+// flight proposal, since it decided another proposal at its sequence.
+func TestNoOtherNewViewAfterTheInFlightProposalIsRefused(t *testing.T) {
+	verifier := &mocks.VerifierMock{}
+	verifier.On("VerifySignature", mock.Anything).Return(nil)
+	verifier.On("VerifyConsenterSig", mock.Anything, mock.Anything).Return(nil, nil)
+
+	vc, app, viewChangedChan := newViewChangerWithInFlight(t, verifier)
+	ticker := make(chan time.Time)
+	vc.Ticker = ticker
+	vc.ResendTimeout = time.Minute
+	vc.ViewChangeTimeout = time.Minute
+	var refused atomic.Bool
+	baseLogger := vc.Logger.(*zap.SugaredLogger).Desugar()
+	vc.Logger = baseLogger.WithOptions(zap.Hooks(func(entry zapcore.Entry) error {
+		if strings.Contains(entry.Message, "decided another proposal at the sequence of the in flight proposal") {
+			refused.Store(true)
+		}
+		return nil
+	})).Sugar()
+	// the node already decided another proposal at the sequence of the in flight proposal, so it can't carry it
+	vc.Checkpoint.Set(types.Proposal{
+		Payload:              []byte{9},
+		Header:               []byte{2},
+		Metadata:             bft.MarshalOrPanic(&protos.ViewMetadata{LatestSequence: 2, ViewId: 0}),
+		VerificationSequence: 1,
+	}, lastDecisionSignatures)
+
+	restoreViewChange(t, vc, 1)
+	defer vc.Stop()
+
+	newView := func(viewData *protos.ViewData) *protos.Message {
+		raw := bft.MarshalOrPanic(viewData)
+		return &protos.Message{
+			Content: &protos.Message_NewView{
+				NewView: &protos.NewView{
+					SignedViewData: []*protos.SignedViewData{
+						{RawViewData: raw, Signer: 0},
+						{RawViewData: raw, Signer: 1},
+						{RawViewData: raw, Signer: 2},
+					},
+				},
+			},
+		}
+	}
+	// The view changer has no queue, so it takes a message right away, and it takes the tick only once it is done
+	// with it. The tick changes nothing, since no view change is in progress.
+	handle := func(m *protos.Message) {
+		vc.HandleMessage(1, m)
+		ticker <- time.Now()
+	}
+
+	handle(newView(preparedInFlightViewData())) // the in flight proposal is to be carried
+	require.True(t, refused.Load(), "the node did not refuse the in flight proposal")
+
+	handle(newView(proto.Clone(vd).(*protos.ViewData))) // nothing is in flight, so the leader would propose anew
+	require.Empty(t, viewChangedChan, "the node acted on a second new view message for the view")
+	app.AssertNotCalled(t, "Deliver")
+}
+
+// restoreViewChange starts the view changer the way a node that restarts in the middle of a view change does:
+// it starts in the view before the given one, and restores the view change to the given view, where it sends its
+// view data again and waits for a new view message. It returns once the view data was sent.
+func restoreViewChange(t *testing.T, vc *bft.ViewChanger, view uint64) {
+	t.Helper()
+
+	// the restore ends with sending the view data, or keeping it if the node is the new leader
+	sent := make(chan struct{})
+	var once sync.Once
+	baseLogger := vc.Logger.(*zap.SugaredLogger).Desugar()
+	vc.Logger = baseLogger.WithOptions(zap.Hooks(func(entry zapcore.Entry) error {
+		if strings.Contains(entry.Message, fmt.Sprintf("sent view data msg, with next view %d,", view)) {
+			once.Do(func() { close(sent) })
+		}
+		return nil
+	})).Sugar()
+
+	// what the restore uses, in case the test doesn't set it up
+	if vc.Comm == nil {
+		comm := &mocks.CommMock{}
+		comm.On("BroadcastConsensus", mock.Anything)
+		comm.On("SendConsensus", mock.Anything, mock.Anything)
+		vc.Comm = comm
+	}
+	if vc.Signer == nil {
+		signer := &mocks.SignerMock{}
+		signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
+		vc.Signer = signer
+	}
+	if vc.InFlight == nil {
+		vc.InFlight = &bft.InFlightData{}
+	}
+	if vc.RequestsTimer == nil {
+		vc.RequestsTimer = &mocks.RequestsTimer{}
+	}
+	if timer, ok := vc.RequestsTimer.(*mocks.RequestsTimer); ok {
+		timer.On("StopTimers")
+	}
+	if vc.Controller == nil {
+		vc.Controller = &mocks.ViewController{}
+	}
+	if controller, ok := vc.Controller.(*mocks.ViewController); ok {
+		expectAbortAndHold(controller)
+	}
+
+	vc.Restore = make(chan struct{}, 1)
+	vc.Restore <- struct{}{}
+	vc.Start(view - 1)
+
+	select {
+	case <-sent:
+	case <-time.After(time.Minute):
+		require.Fail(t, "the view changer did not restore the view change")
+	}
+}
+
+// newViewMsgFor returns a new view message with the given view data from a quorum of the 4 nodes.
+func newViewMsgFor(viewData *protos.ViewData) *protos.Message {
+	raw := bft.MarshalOrPanic(viewData)
+	return &protos.Message{
+		Content: &protos.Message_NewView{
+			NewView: &protos.NewView{
+				SignedViewData: []*protos.SignedViewData{
+					{RawViewData: raw, Signer: 0},
+					{RawViewData: raw, Signer: 1},
+					{RawViewData: raw, Signer: 2},
+				},
+			},
+		},
+	}
+}
+
+// TestStartViewIsEntered makes sure that a node acts on no new view message for the view it starts in,
+// since it already entered that view, and that a node that restores a view change still acts on the new view
+// message for the next view.
+func TestStartViewIsEntered(t *testing.T) {
+	for _, test := range []struct {
+		description string
+		restore     bool
+	}{
+		{description: "a new view message for the start view is ignored", restore: false},
+		{description: "a restored view change acts on the new view message for the next view", restore: true},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			verifier := &mocks.VerifierMock{}
+			verifier.On("VerifySignature", mock.Anything).Return(nil)
+			verifier.On("VerifyConsenterSig", mock.Anything, mock.Anything).Return(nil, nil)
+
+			vc, app, viewChangedChan := newViewChangerWithInFlight(t, verifier)
+			ticker := make(chan time.Time)
+			vc.Ticker = ticker
+			vc.ResendTimeout = time.Minute
+			vc.ViewChangeTimeout = time.Minute
+
+			startView := uint64(1)
+			sentViewData := make(chan struct{}, 1)
+			if test.restore {
+				// the node restores the view change from view 0 to view 1, so it sends its view data again
+				startView = 0
+				vc.Restore = make(chan struct{}, 1)
+				vc.Restore <- struct{}{}
+				comm := &mocks.CommMock{}
+				comm.On("BroadcastConsensus", mock.Anything)
+				comm.On("SendConsensus", uint64(1), mock.Anything).Run(func(mock.Arguments) {
+					sentViewData <- struct{}{}
+				})
+				vc.Comm = comm
+				signer := &mocks.SignerMock{}
+				signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
+				vc.Signer = signer
+				vc.InFlight = &bft.InFlightData{}
+				vc.RequestsTimer.(*mocks.RequestsTimer).On("StopTimers")
+			}
+
+			vc.Start(startView)
+			defer vc.Stop()
+
+			if test.restore {
+				select {
+				case <-sentViewData:
+				case <-time.After(time.Minute):
+					require.Fail(t, "the node did not restore the view change")
+				}
+			}
+
+			// The view changer has no queue, so it takes the message right away, and it takes the tick only once
+			// it is done with it. The tick changes nothing, since no timeout has passed.
+			vc.HandleMessage(1, newViewMsgFor(proto.Clone(vd).(*protos.ViewData)))
+			ticker <- time.Now()
+
+			if test.restore {
+				require.Len(t, viewChangedChan, 1, "the node did not act on the new view message for the next view")
+				require.Equal(t, uint64(1), <-viewChangedChan)
+			} else {
+				require.Empty(t, viewChangedChan, "the node acted on a new view message for the view it started in")
+			}
 			app.AssertNotCalled(t, "Deliver")
 		})
 	}
@@ -2816,7 +3052,7 @@ func TestNewViewOfCurrentViewIsIgnored(t *testing.T) {
 				return nil
 			})).Sugar()
 
-			vc.Start(1)
+			restoreViewChange(t, vc, 1)
 
 			raw := bft.MarshalOrPanic(test.viewData())
 			msg := &protos.Message{
@@ -2963,10 +3199,11 @@ func TestNewViewWithoutLeaderViewData(t *testing.T) {
 			controller := &mocks.ViewController{}
 			viewNumChan := make(chan uint64, 1)
 			seqNumChan := make(chan uint64, 1)
-			controller.On("ViewChanged", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			controller.On("ViewChanged", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
 				viewNumChan <- args.Get(0).(uint64)
 				seqNumChan <- args.Get(1).(uint64)
 			})
+			expectAbortAndHold(controller)
 			reqTimer := &mocks.RequestsTimer{}
 			reqTimer.On("StopTimers")
 			reqTimer.On("RestartTimers")
@@ -3018,7 +3255,7 @@ func TestNewViewWithoutLeaderViewData(t *testing.T) {
 				},
 			}
 
-			vc.Start(1)
+			restoreViewChange(t, vc, 1)
 			vc.HandleMessage(1, msg)
 
 			if test.accepted {
@@ -3039,201 +3276,5 @@ func TestNewViewWithoutLeaderViewData(t *testing.T) {
 
 			vc.Stop()
 		})
-	}
-}
-
-// TestViewChangerKeepsRunningAfterInFlightWaiterLeft makes sure that the view changer keeps running
-// when the view of the in flight proposal decides or asks to sync only after the view changer
-// stopped waiting for it, because the view change timed out.
-func TestViewChangerKeepsRunningAfterInFlightWaiterLeft(t *testing.T) {
-	for _, testCase := range []struct {
-		name string
-		// finish makes the view of the in flight proposal decide or ask to sync
-		finish func(vc *bft.ViewChanger, inFlightProposal types.Proposal)
-		// sync tells whether the view of the in flight proposal calls the synchronizer
-		sync bool
-	}{
-		{
-			name: "decide",
-			finish: func(vc *bft.ViewChanger, inFlightProposal types.Proposal) {
-				for _, signer := range []uint64{0, 2} {
-					vc.HandleViewMessage(signer, &protos.Message{
-						Content: &protos.Message_Commit{
-							Commit: &protos.Commit{
-								View:      0,
-								Seq:       2,
-								Digest:    inFlightProposal.Digest(),
-								Signature: &protos.Signature{Signer: signer, Value: []byte{4}},
-							},
-						},
-					})
-				}
-			},
-		},
-		{
-			name: "sync",
-			finish: func(vc *bft.ViewChanger, inFlightProposal types.Proposal) {
-				// a commit from a newer view, as if sent by this node, which is the leader of the view of the in flight proposal
-				vc.HandleViewMessage(1, &protos.Message{
-					Content: &protos.Message_Commit{
-						Commit: &protos.Commit{
-							View:      1,
-							Seq:       2,
-							Digest:    inFlightProposal.Digest(),
-							Signature: &protos.Signature{Signer: 1, Value: []byte{4}},
-						},
-					},
-				})
-			},
-			sync: true,
-		},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			msgChan := make(chan *protos.Message, 100)
-			comm := &mocks.CommMock{}
-			comm.On("BroadcastConsensus", mock.Anything).Run(func(args mock.Arguments) {
-				select {
-				case msgChan <- args.Get(0).(*protos.Message):
-				default:
-				}
-			})
-			basicLog, err := zap.NewDevelopment()
-			require.NoError(t, err)
-			log := basicLog.Sugar()
-			signer := &mocks.SignerMock{}
-			signer.On("Sign", mock.Anything).Return([]byte{1, 2, 3})
-			signed := make(chan struct{}, 1)
-			signer.On("SignProposal", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-				signed <- struct{}{}
-			}).Return(&types.Signature{ID: 1, Value: []byte{4}})
-			verifier := &mocks.VerifierMock{}
-			verifier.On("VerifySignature", mock.Anything).Return(nil)
-			verifier.On("VerifyConsenterSig", mock.Anything, mock.Anything).Return(nil, nil)
-			verifier.On("RequestsFromProposal", mock.Anything).Return(nil)
-			controller := &mocks.ViewController{}
-			controller.On("ViewChanged", mock.Anything, mock.Anything).Maybe()
-			controller.On("AbortView", mock.Anything)
-			reqTimer := &mocks.RequestsTimer{}
-			reqTimer.On("StopTimers")
-			reqTimer.On("RestartTimers")
-			checkpoint := types.Checkpoint{}
-			checkpoint.Set(lastDecision, lastDecisionSignatures)
-			pruner := &mocks.Pruner{}
-			pruner.On("MaybePruneRevokedRequests")
-
-			// The view of the in flight proposal is held in the middle of deciding or syncing
-			// until the view changer times out and stops waiting for it.
-			finishing := make(chan struct{})
-			timedOut := make(chan struct{})
-			app := &mocks.ApplicationMock{}
-			app.On("Deliver", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-				close(finishing)
-				<-timedOut
-			}).Return(types.Reconfig{InLatestDecision: false})
-			var syncCalls atomic.Int32
-			var timeoutOnce sync.Once
-			synchronizer := &mocks.Synchronizer{}
-			synchronizer.On("Sync").Run(func(args mock.Arguments) {
-				if testCase.sync && syncCalls.Add(1) == 1 {
-					close(finishing)
-					<-timedOut
-					return
-				}
-				timeoutOnce.Do(func() { close(timedOut) }) // the view changer calls sync once it times out
-			})
-
-			ticker := make(chan time.Time)
-			vc := &bft.ViewChanger{
-				SelfID:            1,
-				N:                 4,
-				NodesList:         []uint64{0, 1, 2, 3},
-				Comm:              comm,
-				Logger:            log,
-				Verifier:          verifier,
-				Controller:        controller,
-				Signer:            signer,
-				RequestsTimer:     reqTimer,
-				Ticker:            ticker,
-				ViewChangeTimeout: 10 * time.Second,
-				ResendTimeout:     time.Hour,
-				InFlight:          &bft.InFlightData{},
-				Checkpoint:        &checkpoint,
-				ViewSequences:     &atomic.Value{},
-				State:             &bft.StateRecorder{},
-				InMsqQSize:        int(types.DefaultConfig.IncomingMessageBufferSize),
-				Application:       app,
-				Synchronizer:      synchronizer,
-				Pruner:            pruner,
-				MetricsBlacklist:  api.NewMetricsBlacklist(&disabled.Provider{}),
-				MetricsView:       api.NewMetricsView(&disabled.Provider{}),
-			}
-
-			vc.Start(0)
-
-			vc.HandleMessage(2, viewChangeMsg)
-			vc.HandleMessage(3, viewChangeMsg)
-			waitForMessage(t, msgChan, func(m *protos.Message) bool { return m.GetViewChange() != nil })
-
-			inFlightProposal := types.Proposal{
-				Payload: []byte{1},
-				Header:  []byte{2},
-				Metadata: bft.MarshalOrPanic(&protos.ViewMetadata{
-					LatestSequence: 2,
-					ViewId:         0,
-				}),
-				VerificationSequence: 1,
-			}
-			viewData := proto.Clone(vd).(*protos.ViewData)
-			viewData.InFlightProposal = &protos.Proposal{
-				Payload:              inFlightProposal.Payload,
-				Header:               inFlightProposal.Header,
-				Metadata:             inFlightProposal.Metadata,
-				VerificationSequence: uint64(inFlightProposal.VerificationSequence),
-			}
-			viewData.InFlightPrepared = true
-			msg := proto.Clone(viewDataMsg1).(*protos.Message)
-			msg.GetViewData().RawViewData = bft.MarshalOrPanic(viewData)
-			vc.HandleMessage(0, msg)
-			msg2 := proto.Clone(msg).(*protos.Message)
-			msg2.GetViewData().Signer = 2
-			vc.HandleMessage(2, msg2)
-			waitForMessage(t, msgChan, func(m *protos.Message) bool { return m.GetNewView() != nil })
-
-			// the view of the in flight proposal starts after two ticks
-			<-signed
-			ticker <- time.Now()
-			ticker <- time.Now()
-			waitForMessage(t, msgChan, func(m *protos.Message) bool { return m.GetCommit() != nil })
-
-			testCase.finish(vc, inFlightProposal)
-			<-finishing
-
-			ticker <- time.Now().Add(time.Hour) // the view change times out
-
-			// the view changer is back in its main loop, and so it reads the ticker
-			select {
-			case ticker <- time.Now():
-			case <-time.After(3 * time.Second):
-				require.Fail(t, "the view changer is blocked by the view of the in flight proposal") // the view changer is stuck, so it cannot be stopped
-			}
-
-			vc.Stop()
-		})
-	}
-}
-
-func waitForMessage(t *testing.T, msgChan <-chan *protos.Message, match func(*protos.Message) bool) {
-	t.Helper()
-
-	timeout := time.After(3 * time.Second)
-	for {
-		select {
-		case m := <-msgChan:
-			if match(m) {
-				return
-			}
-		case <-timeout:
-			require.FailNow(t, "the expected message was not broadcast")
-		}
 	}
 }
