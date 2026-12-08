@@ -151,7 +151,7 @@ type View struct {
 	// answer lagging nodes; [ProposalSequence, ProposalSequence+W) are processed; ProposalSequence+W
 	// is only accepted (its votes and pre-prepare kept), as the "next" sequence was before.
 	slots map[uint64]*seqState
-	// verifiedSigs receives the commit signatures the verification goroutines verified, tagged by sequence.
+	// verifiedSigs receives the result of every commit signature verification, tagged by sequence.
 	verifiedSigs chan verifiedSig
 	// resendTick fires when the leader should broadcast its open pre-prepares again. It is nil, and never
 	// fires, unless the depth is above one and this node leads the view (tests inject a channel).
@@ -203,6 +203,7 @@ type seqState struct {
 	commits      *voteSet
 	sigCollector *voteVerifier
 	signatures   []types.Signature // the verified commit signatures, up to Quorum-1
+	verifying    int               // the commits handed to verification whose result did not come back yet
 	mySig        *types.Signature
 	voterIDs     []uint64 // who sent a prepare with the expected digest
 
@@ -238,9 +239,13 @@ func (s *seqState) release() {
 }
 
 // verifiedSig is a commit signature a verification goroutine verified, for the sequence it was cast on.
+// verifiedSig is the result of verifying the signature of one commit. A failed verification is reported
+// too, so that the slot takes another commit in its place.
 type verifiedSig struct {
-	seq uint64
-	sig types.Signature
+	seq   uint64
+	from  *voteVerifier // the collector of the slot the commit was taken from
+	sig   types.Signature
+	valid bool
 }
 
 // depth returns the pipeline depth W in effect: PipelineDepth, with 0 treated as 1.
@@ -284,7 +289,7 @@ func (v *View) setup() {
 	v.viewEnded.Add(1)
 
 	v.slots = make(map[uint64]*seqState)
-	// Every slot that is in flight at the same time casts at most N-1 verified commit signatures;
+	// Every slot that is in flight at the same time has at most N-1 commit signatures verified;
 	// the sends also give up when the view is aborted, so the capacity is not load-bearing.
 	v.verifiedSigs = make(chan verifiedSig, int(v.N)*(2*int(v.depth())+2))
 	v.head = v.ProposalSequence
@@ -685,10 +690,16 @@ func (v *View) storePrePrepare(slot *seqState, pp *protos.PrePrepare, m *protos.
 	slot.prePrepare = m
 }
 
-// acceptVerifiedSig collects a verified commit signature into its slot, up to the Quorum-1 the slot needs.
+// acceptVerifiedSig takes the result of one commit signature verification: a valid signature is collected
+// into its slot, up to the Quorum-1 the slot needs, and a failed one leaves room for stepCommits to take
+// the next commit that is queued.
 func (v *View) acceptVerifiedSig(vs verifiedSig) {
 	slot := v.slots[vs.seq]
-	if slot == nil || slot.phase != slotPrepared || len(slot.signatures) >= v.Quorum-1 {
+	if slot == nil || slot.sigCollector != vs.from {
+		return // the slot was delivered, or is not the one the commit was taken from
+	}
+	slot.verifying--
+	if !vs.valid || slot.phase != slotPrepared || len(slot.signatures) >= v.Quorum-1 {
 		return
 	}
 	slot.signatures = append(slot.signatures, vs.sig)
@@ -954,8 +965,12 @@ func (v *View) stepPrepares(slot *seqState) {
 	slot.phase = slotPrepared
 }
 
-// stepCommits hands the commits that arrived for the slot to verification goroutines, whose results come
+// stepCommits hands commits that arrived for the slot to verification goroutines, whose results come
 // back through verifiedSigs, and marks the slot committed once Quorum-1 signatures were verified.
+//
+// It takes only as many commits as the slot still lacks signatures, counting the ones being verified.
+// The others stay queued: one of them is taken for every verification that fails, and none once the
+// quorum is reached. Every commit that arrived used to be verified, also the ones beyond the quorum.
 func (v *View) stepCommits(slot *seqState) {
 	if slot.sigCollector == nil {
 		slot.sigCollector = &voteVerifier{
@@ -967,17 +982,23 @@ func (v *View) stepCommits(slot *seqState) {
 	}
 
 	collector := slot.sigCollector // the slot may be released before a goroutine runs; the collector stays
-	for {
+	for len(slot.signatures)+slot.verifying < v.Quorum-1 {
+		var commit *protos.Message
 		select {
 		case vote := <-slot.commits.votes:
-			// Valid votes end up written into the 'verifiedSigs' channel.
-			go func(vote *protos.Message) {
-				collector.verifyVote(vote)
-			}(vote.Message)
-			continue
+			commit = vote.Message
 		default:
 		}
-		break
+		if commit == nil {
+			break // nothing is queued; the commits that arrive later step the slot again
+		}
+		if commit.GetCommit().GetDigest() != collector.expectedDigest {
+			v.Logger.Warnf("Got wrong digest at processCommits for seq %d", commit.GetCommit().GetSeq())
+			continue
+		}
+		// The result, valid or not, ends up written into the 'verifiedSigs' channel.
+		slot.verifying++
+		go collector.verifyVote(commit)
 	}
 
 	if len(slot.signatures) < v.Quorum-1 {
@@ -1295,34 +1316,34 @@ type voteVerifier struct {
 	expectedDigest string
 }
 
+// verifyVote verifies the signature of a commit whose digest is the expected one and reports the result,
+// valid or not, to the view.
 func (vv *voteVerifier) verifyVote(vote *protos.Message) {
+	select {
+	case <-vv.v.abortChan: // the view ended, nobody collects signatures anymore
+		return
+	default:
+	}
+
 	commit := vote.GetCommit()
-	if commit.GetDigest() != vv.expectedDigest {
-		vv.v.Logger.Warnf("Got wrong digest at processCommits for seq %d", commit.GetSeq())
-		return
-	}
-
-	_, err := vv.v.Verifier.VerifyConsenterSig(types.Signature{
-		ID:    commit.GetSignature().GetSigner(),
-		Value: commit.GetSignature().GetValue(),
-		Msg:   commit.GetSignature().GetMsg(),
-	}, *vv.proposal)
-	if err != nil {
-		vv.v.Logger.Warnf("Couldn't verify %d's signature: %v", commit.GetSignature().GetSigner(), err)
-		return
-	}
-
-	verified := verifiedSig{
-		seq: vv.seq,
+	result := verifiedSig{
+		seq:  vv.seq,
+		from: vv,
 		sig: types.Signature{
 			ID:    commit.GetSignature().GetSigner(),
 			Value: commit.GetSignature().GetValue(),
 			Msg:   commit.GetSignature().GetMsg(),
 		},
 	}
+	_, err := vv.v.Verifier.VerifyConsenterSig(result.sig, *vv.proposal)
+	if err != nil {
+		vv.v.Logger.Warnf("Couldn't verify %d's signature: %v", commit.GetSignature().GetSigner(), err)
+	}
+	result.valid = err == nil
+
 	select {
-	case vv.v.verifiedSigs <- verified:
-	case <-vv.v.abortChan: // the view ended, nobody collects signatures anymore
+	case vv.v.verifiedSigs <- result:
+	case <-vv.v.abortChan:
 	}
 }
 
