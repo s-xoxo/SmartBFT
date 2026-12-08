@@ -318,7 +318,7 @@ func (v *ViewChanger) processMsg(sender uint64, m *protos.Message) {
 
 	// viewData message
 	if vd := m.GetViewData(); vd != nil {
-		v.Logger.Debugf("Node %d is processing a view data message %s from %d", v.SelfID, MsgToString(m), sender)
+		v.Logger.Debugf("Node %d is processing a view data message %s from %d", v.SelfID, msgStringer{m}, sender)
 		if !v.validateViewDataMsg(vd, sender) {
 			return
 		}
@@ -329,14 +329,14 @@ func (v *ViewChanger) processMsg(sender uint64, m *protos.Message) {
 
 	// newView message
 	if nv := m.GetNewView(); nv != nil {
-		v.Logger.Debugf("Node %d is processing a new view message %s from %d", v.SelfID, MsgToString(m), sender)
+		v.Logger.Debugf("Node %d is processing a new view message %s from %d", v.SelfID, msgStringer{m}, sender)
 		leader := v.getLeader()
 		if sender != leader {
 			v.Logger.Warnf("Node %d got newView message %v from %d, expected sender to be %d the next leader", v.SelfID, MsgToString(m), sender, leader)
 			return
 		}
 		if v.acceptedNewView {
-			v.Logger.Debugf("Node %d got newView message %v from %d, but it is already in view %d, ignoring it", v.SelfID, MsgToString(m), sender, v.currView)
+			v.Logger.Debugf("Node %d got newView message %v from %d, but it is already in view %d, ignoring it", v.SelfID, msgStringer{m}, sender, v.currView)
 			return
 		}
 		v.processNewViewMsg(nv)

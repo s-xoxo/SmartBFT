@@ -740,6 +740,17 @@ func MsgToString(m *protos.Message) string {
 	}
 }
 
+// msgStringer puts off MsgToString until the message is formatted. Passed as an argument of a log
+// call it costs nothing when the logger drops the record without formatting it, which is what a
+// logger does with a debug record while its level is above debug.
+type msgStringer struct {
+	m *protos.Message
+}
+
+func (s msgStringer) String() string {
+	return MsgToString(s.m)
+}
+
 func prePrepareToString(prp *protos.PrePrepare) string {
 	if prp == nil {
 		return "<empty PrePrepare>"

@@ -434,7 +434,7 @@ func (v *View) processMsg(sender uint64, m *protos.Message) {
 		return
 	}
 
-	v.Logger.Debugf("%d got message %s from %d with seq %d", v.SelfID, MsgToString(m), sender, msgProposalSeq)
+	v.Logger.Debugf("%d got message %s from %d with seq %d", v.SelfID, msgStringer{m}, sender, msgProposalSeq)
 	if msgProposalSeq < low || msgProposalSeq > low+v.acceptDepth() {
 		if v.waitsInBacklog(msgProposalSeq) {
 			return
@@ -1219,11 +1219,11 @@ func (v *View) handlePrevSeqMessage(msgProposalSeq, sender uint64, m *protos.Mes
 		}
 	}
 
-	prevMsgFound := fmt.Sprintf("but didn't have a previous %s to send back.", msgType)
 	if found {
-		prevMsgFound = fmt.Sprintf("sent back previous %s.", msgType)
+		v.Logger.Debugf("Got %s for previous sequence (%d) from %d, sent back previous %s.", msgType, msgProposalSeq, sender, msgType)
+		return
 	}
-	v.Logger.Debugf("Got %s for previous sequence (%d) from %d, %s", msgType, msgProposalSeq, sender, prevMsgFound)
+	v.Logger.Debugf("Got %s for previous sequence (%d) from %d, but didn't have a previous %s to send back.", msgType, msgProposalSeq, sender, msgType)
 }
 
 func (v *View) discoverIfSyncNeeded(sender uint64, m *protos.Message) {
