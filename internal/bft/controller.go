@@ -1236,14 +1236,27 @@ type decision struct {
 	delivered  chan struct{} // closed once the decision was delivered to the application
 }
 
-// BroadcastConsensus broadcasts the message and informs the heartbeat monitor if necessary
+// BroadcastConsensus broadcasts the message and informs the heartbeat monitor if necessary.
+// A Comm that can send one message to several nodes at once (api.ConsensusBroadcaster) is given all the
+// nodes in one call; any other is called once for every node, as before.
 func (c *Controller) BroadcastConsensus(m *protos.Message) {
-	for _, node := range c.NodesList {
-		// Do not send to yourself
-		if c.ID == node {
-			continue
+	if broadcaster, ok := c.Comm.(api.ConsensusBroadcaster); ok {
+		targets := make([]uint64, 0, len(c.NodesList))
+		for _, node := range c.NodesList {
+			// Do not send to yourself
+			if c.ID != node {
+				targets = append(targets, node)
+			}
 		}
-		c.SendConsensus(node, m)
+		broadcaster.SendConsensusToAll(targets, m)
+	} else {
+		for _, node := range c.NodesList {
+			// Do not send to yourself
+			if c.ID == node {
+				continue
+			}
+			c.SendConsensus(node, m)
+		}
 	}
 
 	if m.GetPrePrepare() != nil || m.GetPrepare() != nil || m.GetCommit() != nil {
