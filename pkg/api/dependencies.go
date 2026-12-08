@@ -29,6 +29,18 @@ type Comm interface {
 	Nodes() []uint64
 }
 
+// ConsensusBroadcaster is an optional extension of Comm. A broadcast sends one message to every other node,
+// and a Comm that encodes the message in SendConsensus encodes it once for each of them. A Comm that
+// implements this interface is given the message together with all the nodes it goes to instead, so that it
+// can encode the message once and send the same bytes to each node.
+type ConsensusBroadcaster interface {
+	// SendConsensusToAll sends the consensus protocol related message m to each of the nodes in targetIDs,
+	// with the effect a call of SendConsensus for each of them, in that order, would have. It is called
+	// instead of those calls. The implementation must not change m, nor keep or change targetIDs, and is
+	// called from several goroutines, as SendConsensus is.
+	SendConsensusToAll(targetIDs []uint64, m *protos.Message)
+}
+
 // Assembler creates proposals.
 type Assembler interface {
 	// AssembleProposal creates a proposal which includes
